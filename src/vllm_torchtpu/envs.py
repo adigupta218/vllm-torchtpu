@@ -146,6 +146,8 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     TPU_NO_CODE_FUNCTIONS_MAX_TOKENS: int = 0
+    TPU_PREFILL_ND_HIER_DUAL_SC_RS: bool = False
+    TPU_PREFILL_FUSIONS_BUFFERING_LEVEL: int = 0
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
@@ -1077,6 +1079,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the compiler.
     "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS": env_nonnegative_int(
         "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", 0
+    ),
+    # On prefill buckets (>= 1024 tokens), override XLA SparseCore collective
+    # options for ascending-mesh 2D ND collectives: fuse intra-chip reduction
+    # into the first ND reduce-scatter phase (hierarchical), split reduce-scatter
+    # across both SparseCores (Ghostfish tensor_split_factor=2), and set the
+    # all-gather latency-bound threshold to 0 so throughput-bound FP8 all-gathers
+    # stay on the dual-link Hamiltonian ring.
+    "TPU_PREFILL_ND_HIER_DUAL_SC_RS": env_bool(
+        "TPU_PREFILL_ND_HIER_DUAL_SC_RS", default=False
+    ),
+    # On prefill buckets (>= 1024 tokens), override XLA's
+    # xla_tpu_fusions_buffering_level option (0 = leave at XLA Auto default;
+    # e.g. 3 = triple-buffered HBM<->VMEM fusion DMA windows when VMEM fits).
+    "TPU_PREFILL_FUSIONS_BUFFERING_LEVEL": env_nonnegative_int(
+        "TPU_PREFILL_FUSIONS_BUFFERING_LEVEL", 0
     ),
     # Temporary opt-in workaround: reloads each newly compiled PJRT executable
     # from its serialized artifact to free compile-only host DRAM, until

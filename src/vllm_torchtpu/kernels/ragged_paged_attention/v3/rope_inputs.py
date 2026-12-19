@@ -37,8 +37,22 @@ from jax.experimental.pallas import tpu as pltpu
 HEAD_DIM = 128
 _HALF = HEAD_DIM // 2
 # Rows per grid step and per loop iteration in it.
+# Candidates are tried in order inside JAX lowering (`_block_rows_for`), while
+# `supports` checks only `_FALLBACK_BLOCK_ROWS` divisibility so TorchDynamo
+# records a single SymInt modulo guard across 1280/1536/2048-row SP chunks
+# (collapsing 5120/6144/8192 buckets into one AOT trace).
 _BLOCK_ROWS = 512
-_SLAB_ROWS = 16
+_FALLBACK_BLOCK_ROWS = 256
+_BLOCK_ROWS_CANDIDATES = (1024, 768, 640, _BLOCK_ROWS, _FALLBACK_BLOCK_ROWS)
+_SLAB_ROWS = 32
+
+
+def _block_rows_for(num_rows: int) -> int:
+    if num_rows > 0:
+        for block_rows in _BLOCK_ROWS_CANDIDATES:
+            if num_rows % block_rows == 0:
+                return block_rows
+    return 0
 
 
 def _rotate(x: jax.Array, cos2: jax.Array, sin2: jax.Array) -> jax.Array:
@@ -107,7 +121,7 @@ def _rope_qkv_kernel(qkv_ref, cos_sin_ref, *refs, num_q_heads, block_rows):
         )
         return carry
 
-    jax.lax.fori_loop(0, block_rows // _SLAB_ROWS, slab, 0, unroll=2)
+    jax.lax.fori_loop(0, block_rows // _SLAB_ROWS, slab, 0, unroll=4)
 
 
 def supports_heads(num_q_heads: int, num_kv_heads: int, head_dim: int) -> bool:
@@ -118,10 +132,17 @@ def supports_heads(num_q_heads: int, num_kv_heads: int, head_dim: int) -> bool:
 
 def supports(num_rows: int, num_q_heads: int, num_kv_heads: int, head_dim: int) -> bool:
     """Whether `rope_qkv_rows` takes row blocks of `num_rows` rows of this
-    attention's heads."""
+    attention's heads.
+
+    Checks only `_FALLBACK_BLOCK_ROWS` divisibility rather than calling
+    `_block_rows_for` so TorchDynamo emits one SymInt guard across 1280-,
+    1536-, and 2048-row sequence-parallel chunks; `_block_rows_for` picks the
+    largest dividing block size during JAX lowering.
+    """
     return (
         supports_heads(num_q_heads, num_kv_heads, head_dim)
-        and num_rows % _BLOCK_ROWS == 0
+        and num_rows > 0
+        and num_rows % _FALLBACK_BLOCK_ROWS == 0
     )
 
 
@@ -145,11 +166,13 @@ def rope_qkv_rows(
     assert supports(n, num_q_heads, 1, HEAD_DIM), (n, width)
     assert cos_sin.shape == (n, HEAD_DIM), cos_sin.shape
     assert num_tokens % n == 0 and 0 <= block < num_tokens // n
+    block_rows = _block_rows_for(n)
+    assert block_rows > 0, (n, width)
     pairs = num_q_heads // 2
-    offset = block * (n // _BLOCK_ROWS)
+    offset = block * (n // block_rows)
     in_specs = [
-        pl.BlockSpec((_BLOCK_ROWS, width), lambda i: (i, 0)),
-        pl.BlockSpec((_BLOCK_ROWS, HEAD_DIM), lambda i: (i, 0)),
+        pl.BlockSpec((block_rows, width), lambda i: (i, 0)),
+        pl.BlockSpec((block_rows, HEAD_DIM), lambda i: (i, 0)),
     ]
     out_shape = (
         jax.ShapeDtypeStruct((1, num_tokens, pairs, 2, HEAD_DIM), qkv.dtype),
@@ -165,21 +188,29 @@ def rope_qkv_rows(
         aliases = {2: 0, 3: 1}
     return pl.pallas_call(
         functools.partial(
-            _rope_qkv_kernel, num_q_heads=num_q_heads, block_rows=_BLOCK_ROWS
+            _rope_qkv_kernel, num_q_heads=num_q_heads, block_rows=block_rows
         ),
-        grid=(n // _BLOCK_ROWS,),
+        grid=(n // block_rows,),
         in_specs=in_specs,
         out_specs=(
             pl.BlockSpec(
-                (1, _BLOCK_ROWS, pairs, 2, HEAD_DIM),
+                (1, block_rows, pairs, 2, HEAD_DIM),
                 lambda i: (0, offset + i, 0, 0, 0),
             ),
             pl.BlockSpec(
-                (_BLOCK_ROWS, 1, 2, HEAD_DIM), lambda i: (offset + i, 0, 0, 0)
+                (block_rows, 1, 2, HEAD_DIM), lambda i: (offset + i, 0, 0, 0)
             ),
         ),
         out_shape=out_shape,
         input_output_aliases=aliases,
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            disable_bounds_checks=True,
+        ),
         name=f"rope_qkv_rows_{block}",
+        cost_estimate=pl.CostEstimate(
+            flops=4 * n * (num_q_heads + 1) * HEAD_DIM,
+            transcendentals=0,
+            bytes_accessed=2 * n * (width + HEAD_DIM) + 2 * n * width,
+        ),
     )(*args)

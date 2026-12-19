@@ -67,6 +67,8 @@ DECODE_SEQS_PER_STEP = 2
 # iteration.
 _DECODE_ZERO_ROWS = 64
 
+_LOG2E = math.log2(math.e)
+
 # A call whose q and new kv rows take at most this many bytes (a decode bucket's:
 # 112 KiB at 32 tokens for 12 q / 1 KV heads of 128) reserves only the VMEM it
 # uses: its scratch plus RPA_VMEM_HEADROOM_BYTES for Mosaic's temporaries and
@@ -512,7 +514,7 @@ def _ragged_paged_attention_kernel_loop(
     assert head_dim % 128 == 0
     assert bkv_sz % page_size == 0
     bkv_p = bkv_sz // page_size
-    bq_rows = bq_x2_ref.shape[2]
+    bq_rows = seqs_per_step if dense_out else bq_x2_ref.shape[2]
     # Pages, and v's packed sublane tile for the mask slice of a ladder chunk.
     ladder_align = math.lcm(page_size, 8 * kv_packing)
     # The DECODE ring holds one block per sequence, ring_positions steps of
@@ -520,7 +522,8 @@ def _ragged_paged_attention_kernel_loop(
     decode_ring = num_bkv_slots > 2
     ring_positions = num_bkv_slots // seqs_per_step
     assert not decode_ring or (
-        static_q_len == 1
+        case == RpaCase.DECODE
+        and static_q_len == 1
         and bkv_sz >= pages_per_seq * page_size
         and bkv_csz == bkv_sz
         and bkv_csz % ladder_align == 0
@@ -533,7 +536,7 @@ def _ragged_paged_attention_kernel_loop(
     assert decode_ring or seqs_per_step == 1
     # A step's rows are one packed bf16 sublane: two sequences, two rows a word.
     assert not dense_out or (decode_ring and seqs_per_step == 2 and q_packing == 2)
-    # store_dense_bo packs the bf16 output's bits as they are.
+    # store_dense_bo packs the f32 output into bf16 pairs.
     assert not dense_out or (q_hbm_ref.dtype == acc_ref.dtype == jnp.bfloat16)
     start_seq_idx, end_seq_idx = case.get_range(distribution_ref)
     num_seqs = end_seq_idx - start_seq_idx
@@ -582,6 +585,35 @@ def _ragged_paged_attention_kernel_loop(
     debug_print("[RPA debug] cur_seq_start_bkv_idx={}", cur_seq_start_bkv_idx)
     debug_print("[RPA debug] next_seq_start_bkv_idx={}", next_seq_start_bkv_idx)
 
+    use_exp2 = (
+        soft_cap is None
+        and q_scale is None
+        and k_scale is None
+        and q_dtype in (jnp.bfloat16, jnp.float32)
+    )
+    max_kv_len = pages_per_seq * page_size
+    mask_int_ty = jnp.int32
+    if (
+        get_dtype_packing(q_dtype) != 1
+        and get_tpu_version() >= 6
+        and max_kv_len <= jnp.iinfo(jnp.int16).max
+    ):
+        mask_int_ty = jnp.int16
+
+    def mask_v_tail(v, *, processed_kv_len, effective_kv_len, valid_kv_prefix):
+        v_tail = v[valid_kv_prefix:]
+        v_span = (processed_kv_len + valid_kv_prefix).astype(
+            mask_int_ty
+        ) + lax.broadcasted_iota(mask_int_ty, v_tail.shape, 0)
+        v_tail = jnp.where(
+            v_span < effective_kv_len.astype(mask_int_ty), v_tail, 0.0
+        )
+        return (
+            jnp.concatenate([v[:valid_kv_prefix], v_tail], axis=0)
+            if valid_kv_prefix
+            else v_tail
+        )
+
     def flash_attention_step1_qk_softmax(
         q,  # [actual_bq_csz * num_q_heads_per_kv_head, head_dim]
         k,  # [csz, head_dim], csz <= bkv_csz
@@ -593,6 +625,7 @@ def _ragged_paged_attention_kernel_loop(
         processed_kv_len,
         effective_kv_len,
         valid_kv_prefix=0,
+        skip_masks=False,
     ):
         """`valid_kv_prefix`: the leading rows of v the caller knows are finite;
         only the rows past it need the invalid-kv mask on v (p is 0 on the
@@ -618,64 +651,67 @@ def _ragged_paged_attention_kernel_loop(
                 q = jnp.clip(q, min=minval, max=maxval)
             q = q.astype(k.dtype)
 
-        s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32).astype(out_dtype)
-        s *= sm_scale
-        if k_scale is not None:
-            s *= k_scale
-        if q_scale is not None:
-            s *= q_scale
-        if soft_cap is not None:
-            s = soft_cap * jnp.tanh(s / soft_cap)
-
-        max_kv_len = pages_per_seq * page_size
-        int_ty = jnp.int32
-        if (
-            get_dtype_packing(q_dtype) != 1
-            and get_tpu_version() >= 6
-            and max_kv_len <= jnp.iinfo(jnp.int16).max
-        ):
-            int_ty = jnp.int16
-        processed_q_len_int = processed_q_len.astype(int_ty)
-        processed_kv_len_int = processed_kv_len.astype(int_ty)
-        effective_kv_len_int = effective_kv_len.astype(int_ty)
-        q_span = processed_q_len_int + (
-            lax.broadcasted_iota(jnp.int32, s.shape, 0) // num_q_heads_per_kv_head
-        ).astype(int_ty)
-        k_span = processed_kv_len_int + lax.broadcasted_iota(int_ty, s.shape, 1)
-
-        mask = None
-        if use_causal_mask:
-            assert not skip_kv_mask
-            mask = mask_and(mask, q_span >= k_span)
-
-        if not skip_kv_mask:
-            mask = mask_and(mask, k_span < effective_kv_len_int)
-        if not skip_kv_mask and valid_kv_prefix < k.shape[0]:
-            v_tail = v[valid_kv_prefix:]
-            v_span = (processed_kv_len + valid_kv_prefix).astype(
-                int_ty
-            ) + lax.broadcasted_iota(int_ty, v_tail.shape, 0)
-            v_tail = jnp.where(v_span < effective_kv_len_int, v_tail, 0.0)
-            v = (
-                jnp.concatenate([v[:valid_kv_prefix], v_tail], axis=0)
-                if valid_kv_prefix
-                else v_tail
+        if use_exp2:
+            # Fold sm_scale * log2(e) onto q ([bq_c*nq, head_dim]) instead of
+            # scaling [bq_c*nq, bkv_c] scores, and use hardware exp2 for softmax.
+            q = q * (sm_scale * _LOG2E)
+            s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32).astype(
+                out_dtype
             )
+        else:
+            s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32).astype(
+                out_dtype
+            )
+            s *= sm_scale
+            if k_scale is not None:
+                s *= k_scale
+            if q_scale is not None:
+                s *= q_scale
+            if soft_cap is not None:
+                s = soft_cap * jnp.tanh(s / soft_cap)
 
-        if sliding_window is not None:
-            mask = mask_and(mask, q_span < k_span + sliding_window)
+        if not skip_masks:
+            mask = None
+            if use_causal_mask or not skip_kv_mask or sliding_window is not None:
+                processed_kv_len_int = processed_kv_len.astype(mask_int_ty)
+                effective_kv_len_int = effective_kv_len.astype(mask_int_ty)
+                k_span = processed_kv_len_int + lax.broadcasted_iota(
+                    mask_int_ty, s.shape, 1
+                )
+                if use_causal_mask or sliding_window is not None:
+                    processed_q_len_int = processed_q_len.astype(mask_int_ty)
+                    q_span = processed_q_len_int + (
+                        lax.broadcasted_iota(jnp.int32, s.shape, 0)
+                        // num_q_heads_per_kv_head
+                    ).astype(mask_int_ty)
+                if use_causal_mask:
+                    assert not skip_kv_mask
+                    mask = mask_and(mask, q_span >= k_span)
+                if not skip_kv_mask:
+                    mask = mask_and(mask, k_span < effective_kv_len_int)
+                if sliding_window is not None:
+                    mask = mask_and(mask, q_span < k_span + sliding_window)
 
-        if mask is not None:
-            s = jnp.where(mask, s, cast(float, mask_value))
+            if not skip_kv_mask and valid_kv_prefix < k.shape[0]:
+                v = mask_v_tail(
+                    v,
+                    processed_kv_len=processed_kv_len,
+                    effective_kv_len=effective_kv_len,
+                    valid_kv_prefix=valid_kv_prefix,
+                )
+
+            if mask is not None:
+                s = jnp.where(mask, s, cast(float, mask_value))
 
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
         m_prev = m_ref[...]
         m_curr = jnp.maximum(m_prev, s_rowmax)
         m_ref[...] = m_curr
-        p = jnp.exp(s - broadcast_minor(m_curr, s.shape))
+        exp_fn = jnp.exp2 if use_exp2 else jnp.exp
+        p = exp_fn(s - broadcast_minor(m_curr, s.shape))
 
         p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
-        exp_m_diff = jnp.exp(m_prev - m_curr)
+        exp_m_diff = exp_fn(m_prev - m_curr)
         l_prev = l_ref[...]
         l_ref[...] = exp_m_diff * l_prev + p_rowsum
 
@@ -722,22 +758,32 @@ def _ragged_paged_attention_kernel_loop(
         kv_len_start = bkv_idx * bkv_sz
         kv_p_start = bkv_idx * bkv_p
         q_start = cu_q_lens_ref[seq_idx]
-        q_end = cu_q_lens_ref[seq_idx + 1]
-        q_len = q_end - q_start
-
-        kv_left = kv_len - kv_len_start
-        if skip_kv_update:
-            # KV-sharing layer: the target layer already wrote all kv (including
-            # the current step's tokens) into the shared cache, so fetch every
-            # token from the cache and write nothing back (bkv_sz_frm_new == 0,
-            # so update_sz == 0 and start_update_kv_cache is never triggered).
-            kv_left_frm_cache = kv_left
+        if decode_ring and not skip_kv_update:
+            # Decode ring holds the whole sequence in one block (bkv_idx == 0,
+            # q_len == 1, 1 <= kv_len <= bkv_sz), so bkv_sz_frm_new is
+            # statically 1 and new_kv_len_start == q_start.
+            kv_left = kv_len
+            kv_left_frm_cache = kv_len - 1
+            kv_left_frm_new = 1
+            bkv_sz_frm_cache = kv_len - 1
+            bkv_sz_frm_new = 1
         else:
-            kv_left_frm_cache = jnp.maximum(kv_left - q_len, 0)
-        kv_left_frm_new = kv_left - kv_left_frm_cache
+            q_end = cu_q_lens_ref[seq_idx + 1]
+            q_len = q_end - q_start
 
-        bkv_sz_frm_cache = jnp.minimum(kv_left_frm_cache, bkv_sz)
-        bkv_sz_frm_new = jnp.minimum(bkv_sz - bkv_sz_frm_cache, kv_left_frm_new)
+            kv_left = kv_len - kv_len_start
+            if skip_kv_update:
+                # KV-sharing layer: the target layer already wrote all kv (including
+                # the current step's tokens) into the shared cache, so fetch every
+                # token from the cache and write nothing back (bkv_sz_frm_new == 0,
+                # so update_sz == 0 and start_update_kv_cache is never triggered).
+                kv_left_frm_cache = kv_left
+            else:
+                kv_left_frm_cache = jnp.maximum(kv_left - q_len, 0)
+            kv_left_frm_new = kv_left - kv_left_frm_cache
+
+            bkv_sz_frm_cache = jnp.minimum(kv_left_frm_cache, bkv_sz)
+            bkv_sz_frm_new = jnp.minimum(bkv_sz - bkv_sz_frm_cache, kv_left_frm_new)
         page_indices_offset = seq_idx * pages_per_seq + kv_p_start
 
         debug_print(
@@ -799,16 +845,30 @@ def _ragged_paged_attention_kernel_loop(
             )
             debug_print("[RPA debug] num_full_pages={}", num_full_pages)
 
-            new_kv_len_start = q_end - kv_left_frm_new
-            debug_print("[RPA debug] new_kv_len_start={}", new_kv_len_start)
-            _async_copy(
-                kv_hbm_ref.at[pl.ds(new_kv_len_start, bkv_sz_frm_new)],
-                vmem_ref.at[pl.ds(bkv_sz_frm_cache, bkv_sz_frm_new)],
-                sem,
-                wait,
-            )
+            if decode_ring and not skip_kv_update:
+                debug_print("[RPA debug] new_kv_len_start={}", q_start)
+                _async_copy(
+                    kv_hbm_ref.at[pl.ds(q_start, 1)],
+                    vmem_ref.at[pl.ds(bkv_sz_frm_cache, 1)],
+                    sem,
+                    wait=False,
+                )
+            elif not skip_kv_update:
+                new_kv_len_start = q_end - kv_left_frm_new
+                debug_print("[RPA debug] new_kv_len_start={}", new_kv_len_start)
+                _async_copy(
+                    kv_hbm_ref.at[pl.ds(new_kv_len_start, bkv_sz_frm_new)],
+                    vmem_ref.at[pl.ds(bkv_sz_frm_cache, bkv_sz_frm_new)],
+                    sem,
+                    wait=False,
+                )
         else:
-            dst = vmem_ref.at[pl.ds(0, bkv_sz_frm_cache + bkv_sz_frm_new)]
+            total_sz = (
+                kv_len
+                if decode_ring and not skip_kv_update
+                else bkv_sz_frm_cache + bkv_sz_frm_new
+            )
+            dst = vmem_ref.at[pl.ds(0, total_sz)]
             _async_copy(
                 src=dst,
                 dst=dst,
@@ -820,17 +880,54 @@ def _ragged_paged_attention_kernel_loop(
     def _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, *, wait=False):
         sem = sems.at[3, bkv_sem_idx]
         vmem_ref = bkv_x2_ref.at[bkv_sem_idx, :, :num_kv_heads_x2_per_kv_packing]
+        cache_hbm_shape = updated_kv_cache_hbm_ref.shape
+        cache_hbm_ref = updated_kv_cache_hbm_ref.reshape(
+            cache_hbm_shape[0] * cache_hbm_shape[1], *cache_hbm_shape[2:]
+        )
+
+        if static_q_len == 1:
+            # Decode writes at most one new token (update_sz == 1 whenever
+            # called under update_sz > 0), which always lands in a single page.
+            # Emit one direct static-size DMA without lax.fori_loop overhead.
+            if not wait:
+                kv_p_start = offset // page_size
+                ignore = offset % page_size
+                vmem_offset = offset if decode_ring else offset % bkv_sz
+                page_indices_offset = seq_idx * pages_per_seq + kv_p_start
+                debug_print("[RPA debug] -----------start_update_kv_cache-----------")
+                debug_print("[RPA debug] seq_idx={}", seq_idx)
+                debug_print("[RPA debug] bkv_sem_idx={}", bkv_sem_idx)
+                debug_print("[RPA debug] offset={}", offset)
+                debug_print("[RPA debug] vmem_offset={}", vmem_offset)
+                debug_print("[RPA debug] page_indices_offset={}", page_indices_offset)
+                _async_copy(
+                    vmem_ref.at[pl.ds(vmem_offset, 1)],
+                    cache_hbm_ref.at[
+                        pl.ds(
+                            page_indices_ref[page_indices_offset] * page_size + ignore,
+                            1,
+                        )
+                    ],
+                    sem,
+                    wait=False,
+                )
+            else:
+                debug_print("[RPA debug] -----------wait_update_kv_cache-----------")
+                dst = cache_hbm_ref.at[pl.ds(0, 1)]
+                _async_copy(
+                    src=dst,
+                    dst=dst,
+                    sem=sem,
+                    wait=True,
+                )
+            return
+
         bkv_id = offset // bkv_sz
         kv_p_start = offset // page_size
         kv_p_end = cdiv(offset + update_sz, page_size)
         ignore = offset % page_size
         p_ignore = kv_p_start - bkv_id * bkv_p
         page_indices_offset = seq_idx * pages_per_seq + kv_p_start
-
-        cache_hbm_shape = updated_kv_cache_hbm_ref.shape
-        cache_hbm_ref = updated_kv_cache_hbm_ref.reshape(
-            cache_hbm_shape[0] * cache_hbm_shape[1], *cache_hbm_shape[2:]
-        )
 
         debug_print(
             "[RPA debug]"
@@ -1015,6 +1112,16 @@ def _ragged_paged_attention_kernel_loop(
         sz *= num_q_heads_per_kv_head_per_packing
         return strided_load(q_ref, start, sz, 1, dtype=q_dtype)
 
+    def load_vmem_q(kv_head_idx, row):
+        q_ref = (
+            q_hbm_ref.bitcast(jnp.uint32)
+            .at[kv_head_idx, row]
+            .reshape(num_q_heads_per_kv_head_per_packing, head_dim)
+        )
+        return strided_load(
+            q_ref, 0, num_q_heads_per_kv_head_per_packing, 1, dtype=q_dtype
+        )
+
     def load_bkv(bkv_sem_idx, kv_head_idx, start, sz):
         start *= bkv_stride
         sz *= bkv_stride
@@ -1176,23 +1283,51 @@ def _ragged_paged_attention_kernel_loop(
                 )
                 effective_bkv_sz = jnp.maximum(effective_bkv_sz, 0)
 
+                hoist_bkv = actual_num_kv_heads == 1 and actual_bq_sz > actual_bq_csz
+
                 # The pl.loop body over chunks of bkv_csz, or one ladder chunk
                 # of csz at idx 0.
-                def attention_loop(idx, csz=bkv_csz, valid_kv_prefix=0):
+                def attention_loop(
+                    idx, csz=bkv_csz, valid_kv_prefix=0, *, skip_masks=False
+                ):
                     prev_lm_slice = None
                     prev_p = None
                     prev_v = None
                     prev_exp_m_diff = None
                     bkv_start = idx * csz
+                    step_valid_kv_prefix = valid_kv_prefix
+
+                    if hoist_bkv:
+                        # Single KV head reused across all bq_start chunks:
+                        # unpack K/V (and mask boundary V rows) once per KV
+                        # compute chunk instead of once per bq_start iteration.
+                        shared_bk_c, shared_bv_c = load_bkv(
+                            bkv_sem_idx, 0, bkv_start, csz
+                        )
+                        if (
+                            not skip_masks
+                            and not skip_kv_mask
+                            and valid_kv_prefix < csz
+                        ):
+                            shared_bv_c = mask_v_tail(
+                                shared_bv_c,
+                                processed_kv_len=processed_kv_len + bkv_start,
+                                effective_kv_len=effective_kv_len,
+                                valid_kv_prefix=valid_kv_prefix,
+                            )
+                            step_valid_kv_prefix = csz
 
                     for bq_start in range(0, actual_bq_sz, actual_bq_csz):
                         for kv_head_idx in range(actual_num_kv_heads):
-                            bk_c, bv_c = load_bkv(
-                                bkv_sem_idx,
-                                kv_head_idx,
-                                bkv_start,
-                                csz,
-                            )
+                            if hoist_bkv:
+                                bk_c, bv_c = shared_bk_c, shared_bv_c
+                            else:
+                                bk_c, bv_c = load_bkv(
+                                    bkv_sem_idx,
+                                    kv_head_idx,
+                                    bkv_start,
+                                    csz,
+                                )
                             bq_c = load_bq(
                                 bq_sem_idx, kv_head_idx, bq_start, actual_bq_csz
                             )
@@ -1220,7 +1355,8 @@ def _ragged_paged_attention_kernel_loop(
                                     processed_q_len=processed_q_len + bq_start,
                                     processed_kv_len=processed_kv_len + bkv_start,
                                     effective_kv_len=effective_kv_len,
-                                    valid_kv_prefix=valid_kv_prefix,
+                                    valid_kv_prefix=step_valid_kv_prefix,
+                                    skip_masks=skip_masks,
                                 )
                             )
                             if prev_lm_slice is not None:
@@ -1264,7 +1400,27 @@ def _ragged_paged_attention_kernel_loop(
                         )(functools.partial(attention_loop, 0, csz, lo))
                 else:
                     num_loops = cdiv(effective_bkv_sz, bkv_csz)
-                    pl.loop(0, num_loops, unroll=False)(attention_loop)
+                    if (
+                        use_causal_mask
+                        and sliding_window is None
+                        and not skip_kv_mask
+                    ):
+                        # Interior chunks satisfy processed_kv_len + (idx + 1) * bkv_csz
+                        # <= processed_q_len < effective_kv_len, so every key in the chunk
+                        # is strictly causal and valid for every query in this bq block.
+                        num_interior = jnp.minimum(
+                            num_loops,
+                            jnp.maximum(processed_q_len - processed_kv_len, 0)
+                            // bkv_csz,
+                        )
+                        pl.loop(0, num_interior, unroll=False)(
+                            functools.partial(attention_loop, skip_masks=True)
+                        )
+                        pl.loop(num_interior, num_loops, unroll=False)(
+                            functools.partial(attention_loop, skip_masks=False)
+                        )
+                    else:
+                        pl.loop(0, num_loops, unroll=False)(attention_loop)
 
             # Load acc and calculate final output.
             acc = acc_ref[...]
@@ -1333,19 +1489,23 @@ def _ragged_paged_attention_kernel_loop(
                     old_row_start, bo_ids_ref[bo_sem_idx + 2], bo_sem_idx, wait=True
                 )
 
-    def store_dense_bo(out, num_rows, bo_sem_idx):
-        """Stores a step's rows, `out` [num_kv_heads, 2 * nq, head_dim] bf16 (row
-        r * nq + h for sequence r, q head h), as one packed sublane per head:
-        sequence 0 in the low and 1 in the high half of each 32-bit word, as bf16
-        packs a pair of rows. The second row of a step with one sequence is zero."""
+    def store_dense_bo(head_outs, bo_sem_idx, num_rows):
+        """Stores a step's register-resident outputs `head_outs[kv_head][r]` of
+        shape [nq, head_dim] f32 as one packed bf16 sublane per head: sequence 0
+        in the low and 1 in the high half of each 32-bit word, as bf16 packs a
+        pair of rows. A step with one sequence leaves the high half zero."""
         nq = num_q_heads_per_kv_head
-        # A bf16 value's bits are the high half of its (exact) f32 widening.
-        bits = pltpu.bitcast(out.astype(jnp.float32), jnp.uint32)
         bo_ref = bo_x2_ref.at[bo_sem_idx].bitcast(jnp.uint32)
         for kv_head_idx in range(actual_num_kv_heads):
-            low = bits[kv_head_idx, :nq] >> 16
-            high = bits[kv_head_idx, nq:] & jnp.uint32(0xFFFF0000)
-            rows_packed = low | jnp.where(num_rows > 1, high, jnp.uint32(0))
+            rows = head_outs[kv_head_idx]
+            second = (
+                jnp.where(num_rows > 1, rows[1], jnp.zeros_like(rows[0]))
+                if len(rows) > 1
+                else jnp.zeros_like(rows[0])
+            )
+            rows_packed = pltpu.pack_elementwise(
+                [rows[0], second], packed_dtype=jnp.bfloat16
+            )
             for h in range(nq):
                 bo_ref[:, pl.ds((kv_head_idx * nq + h) * head_dim, head_dim)] = (
                     rows_packed[h : h + 1]
@@ -1372,6 +1532,23 @@ def _ragged_paged_attention_kernel_loop(
     # Ladder chunks end on multiples of ladder_align, itself of the u32 tile.
     zero_chunk = math.gcd(_DECODE_ZERO_ROWS, ladder_align)
 
+    def first_zero_row(slot):
+        return kv_lens_ref[start_seq_idx + slot] // zero_chunk * zero_chunk
+
+    def zero_single_chunk(slot, start):
+        """Zeroes one `zero_chunk`-row block `[start, start + zero_chunk)` of a
+        DECODE KV slot; `start` must be a multiple of `zero_chunk` and `< bkv_sz`."""
+        rows = (
+            bkv_x2_ref.bitcast(jnp.uint32)
+            .at[slot]
+            .reshape(bkv_sz * bkv_stride, head_dim)
+        )
+        at = pl.ds(
+            pl.multiple_of(start * bkv_stride, zero_chunk),
+            zero_chunk * bkv_stride,
+        )
+        rows[at] = jnp.zeros((zero_chunk * bkv_stride, head_dim), jnp.uint32)
+
     def zero_slot_rows(slot, start, end):
         """Zeroes rows [start, end) of a DECODE KV slot; both multiples of
         zero_chunk. See decode_ring_prologue for why."""
@@ -1396,19 +1573,20 @@ def _ragged_paged_attention_kernel_loop(
         num_rows = jnp.minimum(end_seq_idx - seq_idx, seqs_per_step)
         step_idx = (seq_idx - start_seq_idx) // seqs_per_step
         slot_start = step_idx % ring_positions * seqs_per_step
-        bq_sem_idx = step_idx % 2
         # A DECODE sequence has one q token, so the step's q rows are contiguous.
         row_start = cu_q_lens_ref[seq_idx]
 
-        next_seq_idx = seq_idx + seqs_per_step
+        if not dense_out:
+            bq_sem_idx = step_idx % 2
+            next_seq_idx = seq_idx + seqs_per_step
 
-        @pl.when(next_seq_idx < end_seq_idx)
-        def prefetch_next_bq():
-            _copy_rows_bq(
-                cu_q_lens_ref[next_seq_idx],
-                jnp.minimum(end_seq_idx - next_seq_idx, seqs_per_step),
-                1 - bq_sem_idx,
-            )
+            @pl.when(next_seq_idx < end_seq_idx)
+            def prefetch_next_bq():
+                _copy_rows_bq(
+                    cu_q_lens_ref[next_seq_idx],
+                    jnp.minimum(end_seq_idx - next_seq_idx, seqs_per_step),
+                    1 - bq_sem_idx,
+                )
 
         ahead_seq_idx = seq_idx + (ring_positions - 1) * seqs_per_step
         ahead_slot_start = (
@@ -1420,7 +1598,58 @@ def _ragged_paged_attention_kernel_loop(
             def prefetch_ahead_bkv(*, r=r):
                 start_fetch_bkv(ahead_seq_idx + r, 0, ahead_slot_start + r)
 
-        _copy_rows_bq(row_start, num_rows, bq_sem_idx, wait=True)
+        @pl.when(seq_idx == start_seq_idx)
+        def zero_ring_tails():
+            # All ring positions' initial fetches (0..num_bkv_slots-1) are now
+            # in flight. Zero each active ring position's tail rows
+            # [first + zero_chunk, pos_end) under step 0's DMA wait, where
+            # pos_end is the max ladder end across all laps that reuse that
+            # ring position.
+            active_positions = jnp.minimum(
+                cdiv(num_seqs, seqs_per_step), ring_positions
+            )
+
+            @pl.loop(0, active_positions, unroll=False)
+            def _(pos):
+                pos_seq_start = start_seq_idx + pos * seqs_per_step
+                num_laps = cdiv(end_seq_idx - pos_seq_start, num_bkv_slots)
+
+                def lap_max(lap, cur_max):
+                    lap_seq = pos_seq_start + lap * num_bkv_slots
+                    for r in range(seqs_per_step):
+                        s_idx = (
+                            lap_seq
+                            if r == 0
+                            else jnp.minimum(lap_seq + r, end_seq_idx - 1)
+                        )
+                        cur_max = jnp.maximum(cur_max, kv_lens_ref[s_idx])
+                    return cur_max
+
+                pos_end = ladder_end(
+                    lax.fori_loop(0, num_laps, lap_max, jnp.int32(0), unroll=False)
+                )
+                if seqs_per_step > 2:
+                    pos_end = jnp.where(
+                        num_seqs % seqs_per_step != 0, bkv_csz, pos_end
+                    )
+                for r in range(seqs_per_step):
+                    slot = pos * seqs_per_step + r
+                    if r == 0:
+                        tail_start = jnp.minimum(
+                            first_zero_row(slot) + zero_chunk, pos_end
+                        )
+                        zero_slot_rows(slot, tail_start, pos_end)
+                    else:
+
+                        @pl.when(start_seq_idx + slot < end_seq_idx)
+                        def _(*, slot=slot):
+                            tail_start = jnp.minimum(
+                                first_zero_row(slot) + zero_chunk, pos_end
+                            )
+                            zero_slot_rows(slot, tail_start, pos_end)
+
+        if not dense_out:
+            _copy_rows_bq(row_start, num_rows, bq_sem_idx, wait=True)
         for r in range(seqs_per_step):
 
             @pl.when(r < num_rows)
@@ -1437,81 +1666,195 @@ def _ragged_paged_attention_kernel_loop(
             # Skip flash attention if debug mode is enabled.
             return
 
-        l_ref[...] = jnp.full_like(l_ref, 0.0)
-        m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
-        acc_ref[...] = jnp.full_like(acc_ref, 0.0)
+        def decode_step1_qk_softmax(
+            q,  # [num_q_heads_per_kv_head, head_dim]
+            k,  # [csz, head_dim]
+            v,  # [csz, head_dim]
+            *,
+            effective_kv_len,
+            q_prescaled=False,
+        ):
+            if q_scale is not None:
+                q = q / q_scale
+                if jnp.issubdtype(k.dtype, jnp.floating):
+                    dtype_info = jnp.finfo(k.dtype)
+                    minval = float(dtype_info.min)
+                    maxval = float(dtype_info.max)
+                    q = jnp.clip(q, min=minval, max=maxval)
+                q = q.astype(k.dtype)
 
-        def attention(kv_lens, csz, valid_kv_prefix):
+            if use_exp2:
+                # Fold sm_scale * log2(e) onto q ([nq, head_dim]) instead of
+                # scaling [nq, csz] scores, and use hardware exp2 for softmax.
+                if not q_prescaled:
+                    q = q * (sm_scale * _LOG2E)
+                s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32).astype(
+                    out_dtype
+                )
+            else:
+                s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32).astype(
+                    out_dtype
+                )
+                s *= sm_scale
+                if k_scale is not None:
+                    s *= k_scale
+                if q_scale is not None:
+                    s *= q_scale
+                if soft_cap is not None:
+                    s = soft_cap * jnp.tanh(s / soft_cap)
+
+            k_span = lax.broadcasted_iota(mask_int_ty, s.shape, 1)
+            s = jnp.where(
+                k_span < effective_kv_len.astype(mask_int_ty),
+                s,
+                cast(float, mask_value),
+            )
+
+            s_rowmax = jnp.max(s, axis=1, keepdims=True)
+            exp_fn = jnp.exp2 if use_exp2 else jnp.exp
+            p = exp_fn(s - s_rowmax)
+            p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
+            return p, v, p_rowsum
+
+        def decode_step2_pv(
+            p,  # [num_q_heads_per_kv_head, csz]
+            v,  # [csz, head_dim]
+            p_rowsum,  # [num_q_heads_per_kv_head, 1]
+        ):
+            pv = jnp.matmul(p, v, preferred_element_type=jnp.float32)
+            if v_scale is not None:
+                pv *= v_scale
+            l = jnp.broadcast_to(p_rowsum, pv.shape).astype(jnp.float32)  # noqa
+            out = (
+                pv * pl.reciprocal(l, approx=True)
+                if out_dtype != jnp.float32
+                else lax.div(pv, l)
+            )
+            return out if dense_out else out.astype(out_dtype)
+
+        def attention(kv_lens, slots, csz, q_rows=None):
             pending_pv = []
             for r, kv_len in enumerate(kv_lens):
                 for kv_head_idx in range(actual_num_kv_heads):
-                    bk_c, bv_c = load_bkv(slot_start + r, kv_head_idx, 0, csz)
-                    bq_c = load_bq(bq_sem_idx, kv_head_idx, r, 1)
-                    lm_slice = (
-                        kv_head_idx,
-                        pl.ds(r * num_q_heads_per_kv_head, num_q_heads_per_kv_head),
-                    )
-                    p, v, exp_m_diff = flash_attention_step1_qk_softmax(
+                    bk_c, bv_c = load_bkv(slots[r], kv_head_idx, 0, csz)
+                    if q_rows is not None:
+                        bq_c = q_rows[r][kv_head_idx]
+                    else:
+                        bq_c = load_bq(bq_sem_idx, kv_head_idx, r, 1)
+                    p, v, p_rowsum = decode_step1_qk_softmax(
                         bq_c,
                         bk_c,
                         bv_c,
-                        l_ref.at[*lm_slice],
-                        m_ref.at[*lm_slice],
-                        processed_q_len=kv_len - 1,
-                        processed_kv_len=jnp.int32(0),
                         effective_kv_len=kv_len,
-                        valid_kv_prefix=valid_kv_prefix,
+                        q_prescaled=(q_rows is not None and use_exp2),
                     )
-                    pending_pv.append((p, v, exp_m_diff, acc_ref.at[*lm_slice]))
-            for args in pending_pv:
-                flash_attention_step2_pv(*args)
-
-        # The step's sequences share the smallest ladder chunk that holds the
-        # longest of them. Every slot row up to that chunk's end is finite (see
-        # decode_ring_prologue), so v needs no mask: p is 0 past each sequence.
-        ladder = get_kv_compute_ladder(bkv_csz, ladder_align, actual_num_kv_heads)
-        for n in range(1, seqs_per_step + 1):
-
-            @pl.when(num_rows == n)
-            def compute_rows(*, n=n):
-                kv_lens = [kv_lens_ref[seq_idx + r] for r in range(n)]
-                max_kv_len = functools.reduce(jnp.maximum, kv_lens)
-                for lo, csz in zip((0, *ladder[:-1]), ladder):
-                    pl.when(jnp.logical_and(max_kv_len > lo, max_kv_len <= csz))(
-                        functools.partial(attention, kv_lens, csz, csz)
-                    )
-
-        acc = acc_ref[...]
-        l = broadcast_minor(l_ref[...], acc.shape)  # noqa
-        out = (
-            acc * pl.reciprocal(l, approx=True)
-            if (l.dtype == jnp.float32 and out_dtype != jnp.float32)
-            else lax.div(acc, l)
-        ).astype(out_dtype)
+                    pending_pv.append((kv_head_idx, r, p, v, p_rowsum))
+            head_outs = [[None] * len(kv_lens) for _ in range(actual_num_kv_heads)]
+            for kv_head_idx, r, p, v, p_rowsum in pending_pv:
+                head_outs[kv_head_idx][r] = decode_step2_pv(p, v, p_rowsum)
+            return tuple(tuple(rows) for rows in head_outs)
 
         bo_sem_idx = step_idx % 2
-        wait_send_rows_bo(bo_sem_idx)
-        if dense_out:
-            # The second step's output buffer is the source of the zeros the
-            # prologue sent.
-            pl.when(step_idx == 1)(wait_clear_dense_out)
-            store_dense_bo(out, num_rows, bo_sem_idx)
+
+        def finish_store(head_outs, n):
+            wait_send_rows_bo(bo_sem_idx)
+            if dense_out:
+                # The second step's output buffer is the source of the zeros the
+                # prologue sent.
+                pl.when(step_idx == 1)(wait_clear_dense_out)
+                store_dense_bo(head_outs, bo_sem_idx, num_rows)
+                bo_ids_ref[bo_sem_idx] = row_start
+                _copy_dense_bo(row_start, bo_sem_idx)
+                return
+            p_nq = num_q_heads_per_kv_head_per_packing
+            for kv_head_idx in range(actual_num_kv_heads):
+                rows = head_outs[kv_head_idx]
+                row_out = (
+                    jnp.concatenate(rows, axis=0) if n > 1 else rows[0]
+                ).astype(q_dtype)
+                bo_kv_ref = (
+                    bo_x2_ref.bitcast(jnp.uint32)
+                    .at[bo_sem_idx, kv_head_idx]
+                    .reshape(bq_rows * p_nq, head_dim)
+                )
+                row_u32 = pltpu.bitcast(row_out, jnp.uint32)
+                dst_ref = (
+                    bo_kv_ref if n == bq_rows else bo_kv_ref.at[pl.ds(0, n * p_nq)]
+                )
+                strided_store(dst_ref, 0, n * p_nq, 1, row_u32)
             bo_ids_ref[bo_sem_idx] = row_start
-            _copy_dense_bo(row_start, bo_sem_idx)
-            return
-        out_ref = (
-            bo_x2_ref.at[bo_sem_idx]
-            .bitcast(jnp.int32)
-            .reshape(
-                actual_num_kv_heads * bq_rows * num_q_heads_per_kv_head_per_packing,
-                head_dim,
-            )
-        )
-        out = pltpu.bitcast(out, out_ref.dtype).reshape(out_ref.shape)
-        strided_store(out_ref, 0, out_ref.shape[0], 1, out)
-        bo_ids_ref[bo_sem_idx] = row_start
-        bo_ids_ref[bo_sem_idx + 2] = num_rows
-        _copy_rows_bo(row_start, num_rows, bo_sem_idx)
+            bo_ids_ref[bo_sem_idx + 2] = num_rows
+            _copy_rows_bo(row_start, num_rows, bo_sem_idx)
+
+        # Each step picks the smallest ladder chunk that covers its longest
+        # sequence via lax.switch, returning register-resident outputs so bo
+        # packing and DMA start are traced once after the ladder. For
+        # seqs_per_step == 2, a partial last step (num_rows == 1) reuses
+        # compute_rows(2) with lane 1 clamped to lane 0 and masked to zero in
+        # store_dense_bo (avoiding a 5th full-bkv_csz attention copy per
+        # inlined layer). Every slot row up to the active chunk end is finite
+        # (see decode_ring_prologue and zero_ring_tails), so v needs no mask:
+        # p is 0 past each sequence.
+        ladder = get_kv_compute_ladder(bkv_csz, ladder_align, actual_num_kv_heads)
+
+        def compute_rows(n):
+            if n == 2 and seqs_per_step == 2:
+                has_second = num_rows > 1
+                seq_ids = (seq_idx, jnp.where(has_second, seq_idx + 1, seq_idx))
+                slots = (
+                    slot_start,
+                    jnp.where(has_second, slot_start + 1, slot_start),
+                )
+                row_ids = (
+                    row_start,
+                    jnp.where(has_second, row_start + 1, row_start),
+                )
+            else:
+                seq_ids = tuple(seq_idx + r for r in range(n))
+                slots = tuple(slot_start + r for r in range(n))
+                row_ids = tuple(row_start + r for r in range(n))
+            kv_lens = [kv_lens_ref[s_idx] for s_idx in seq_ids]
+            q_rows = None
+            if dense_out:
+                # q_hbm_ref is already pinned in VMEM under dense_out: load each
+                # sequence's Q directly and fold sm_scale * log2(e) once before
+                # lax.switch so none of the inlined ladder branches duplicate
+                # VMEM Q loads or pre-scaling instructions.
+                q_rows = tuple(
+                    tuple(
+                        (
+                            load_vmem_q(kv_head_idx, row_ids[r])
+                            * (sm_scale * _LOG2E)
+                            if use_exp2
+                            else load_vmem_q(kv_head_idx, row_ids[r])
+                        )
+                        for kv_head_idx in range(actual_num_kv_heads)
+                    )
+                    for r in range(n)
+                )
+            if n == seqs_per_step and len(ladder) > 1:
+                max_kv_len = functools.reduce(jnp.maximum, kv_lens)
+                ladder_idx = jnp.int32(len(ladder) - 1)
+                for i in range(len(ladder) - 2, -1, -1):
+                    ladder_idx = jnp.where(max_kv_len <= ladder[i], i, ladder_idx)
+                head_outs = lax.switch(
+                    ladder_idx,
+                    [
+                        functools.partial(attention, kv_lens, slots, csz, q_rows)
+                        for csz in ladder
+                    ],
+                )
+            else:
+                head_outs = attention(kv_lens, slots, bkv_csz, q_rows)
+            finish_store(head_outs, n)
+
+        if seqs_per_step == 1:
+            compute_rows(1)
+        elif seqs_per_step == 2:
+            compute_rows(2)
+        else:
+            for n in range(1, seqs_per_step + 1):
+                pl.when(num_rows == n)(functools.partial(compute_rows, n))
 
     ### ------- Kernel start ------- ###
 
@@ -1519,50 +1862,35 @@ def _ragged_paged_attention_kernel_loop(
 
         @pl.when(seq_idx == start_seq_idx)
         def decode_ring_prologue():
-            _copy_rows_bq(
-                cu_q_lens_ref[start_seq_idx],
-                jnp.minimum(num_seqs, seqs_per_step),
-                0,
-            )
-            # Every step's ladder chunk ends by the call's longest sequence's.
-            call_end = ladder_end(
-                lax.fori_loop(
-                    start_seq_idx,
-                    end_seq_idx,
-                    lambda i, m: jnp.maximum(m, kv_lens_ref[i]),
-                    jnp.int32(0),
+            if not dense_out:
+                _copy_rows_bq(
+                    cu_q_lens_ref[start_seq_idx],
+                    jnp.minimum(num_seqs, seqs_per_step),
+                    0,
                 )
-            )
-
             # Each slot's rows from its first sequence's last partial chunk to
-            # call_end are zeroed: rows past a sequence then hold zeros or an
-            # earlier sequence's KV, never VMEM garbage that could be inf or nan,
-            # so the attention leaves them out by its mask on s alone (p = 0)
-            # instead of masking v too. The chunk the fetch shares is zeroed
-            # before the fetch is issued, the rest under the fetches.
-            def first_zero_row(slot):
-                return kv_lens_ref[start_seq_idx + slot] // zero_chunk * zero_chunk
-
-            # All ring positions but one in flight before the first step (the
-            # last position's fetches are issued in step 0).
+            # its ring position's max ladder end are zeroed: rows past a
+            # sequence then hold zeros or an earlier lap's KV, never VMEM
+            # garbage that could be inf or nan, so the attention leaves them
+            # out by its mask on s alone (p = 0) instead of masking v too. The
+            # single overlap chunk shared with the fetch is zeroed before the
+            # fetch is issued; the rest of each slot's tail is zeroed in
+            # zero_ring_tails under step 0's DMA wait after all fetches are in
+            # flight.
             for slot in range(num_bkv_slots):
 
                 @pl.when(start_seq_idx + slot < end_seq_idx)
                 def _(*, slot=slot):
                     first = first_zero_row(slot)
-                    zero_slot_rows(
-                        slot, first, jnp.minimum(first + zero_chunk, call_end)
-                    )
+
+                    @pl.when(first < bkv_sz)
+                    def _():
+                        zero_single_chunk(slot, first)
+
                     if slot < num_bkv_slots - seqs_per_step:
                         start_fetch_bkv(
                             seq_idx=start_seq_idx + slot, bkv_idx=0, bkv_sem_idx=slot
                         )
-
-            for slot in range(num_bkv_slots):
-
-                @pl.when(start_seq_idx + slot < end_seq_idx)
-                def _(*, slot=slot):
-                    zero_slot_rows(slot, first_zero_row(slot) + zero_chunk, call_end)
 
             if dense_out and not debug_mode:
                 # Under the wait for the first step's KV; disjoint from the
@@ -2071,18 +2399,26 @@ def get_default_block_sizes(
             else:
                 # q rows (tokens x q heads per KV head) per fetched q block. One
                 # KV head of 12 (padded to 16) q heads of head_dim 128 per device
-                # (Mistral-Medium-3.5 at TP8) ran its MIXED calls of 8192 tokens,
-                # and of each 2048-token sequence-parallel chunk, fastest at 4x
-                # the rows (bq 128 -> 512); other geometries are unmeasured and
-                # keep 2048.
+                # (Mistral-Medium-3.5 at TP8) ran its MIXED calls of 8192 tokens
+                # and 1024-/2048-token sequence-parallel chunks fastest at bq=512,
+                # and its 1280-/1536-token sequence-parallel chunks fastest at half
+                # a chunk (bq=640/768, cutting KV passes from 3 to 2); other
+                # geometries are unmeasured and keep 2048.
                 measured_geometry = (
                     actual_num_kv_heads == 1
                     and num_q_heads_per_kv_head == 16
                     and head_dim == 128
                 )
-                big_mixed = case == RpaCase.MIXED and max_q >= 2048
-                bq_rows = 8192 if measured_geometry and big_mixed else 2048
-                bq_sz = min(bq_rows // num_q_heads_per_kv_head, max_q // 2)
+                big_mixed = case == RpaCase.MIXED and max_num_tokens >= 1024
+                if (
+                    measured_geometry
+                    and case == RpaCase.MIXED
+                    and max_num_tokens in (1280, 1536)
+                ):
+                    bq_sz = max_num_tokens // 2
+                else:
+                    bq_rows = 8192 if measured_geometry and big_mixed else 2048
+                    bq_sz = min(bq_rows // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(2048, max_kv)
                 bq_csz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_csz = min(512, align_to(max_kv // 2, page_size))
@@ -2397,9 +2733,13 @@ def ragged_paged_attention(
         )
         bkv_double_buf = pltpu.VMEM((num_bkv_slots, *bkv_slot_shape), kv_cache.dtype)
 
-        bq_double_buf = pltpu.VMEM(
-            (2, actual_num_kv_heads, bq_rows, *q.shape[2:]),
-            q.dtype,
+        bq_double_buf = (
+            pltpu.VMEM((8, 128), q.dtype)
+            if call_dense_out
+            else pltpu.VMEM(
+                (2, actual_num_kv_heads, bq_rows, *q.shape[2:]),
+                q.dtype,
+            )
         )
 
         bo_double_buf = (
@@ -2503,6 +2843,12 @@ def ragged_paged_attention(
                 disable_bounds_checks=disable_bounds_checks,
                 # Only set to true if you gurantee there is no race condition.
                 disable_semaphore_checks=disable_semaphore_checks,
+                flags={
+                    "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
+                    "XLA_TPU_RESCHEDULE_DMA_DONES": True,
+                }
+                if tpu_version >= 7
+                else None,
             ),
             out_shape=[
                 pltpu.HBM(
@@ -2570,9 +2916,21 @@ def ragged_paged_attention(
         )
         return o.reshape(max_num_tokens, actual_num_q_heads, head_dim), kv_cache
 
-    # Decode-only
-    q, kv_cache = run_rpa_kernel(
-        q, kv_cache, **d_block_kwargs, static_q_len=1, case=RpaCase.DECODE
+    # Decode-only. Skip launching the kernel when there are no decode sequences
+    # (e.g. sequence-parallel chunks 1..3 in bucket-8192).
+    decode_start, decode_end = RpaCase.DECODE.get_range(distribution)
+    run_decode = functools.partial(
+        run_rpa_kernel,
+        **d_block_kwargs,
+        static_q_len=1,
+        case=RpaCase.DECODE,
+    )
+    q, kv_cache = lax.cond(
+        decode_end > decode_start,
+        run_decode,
+        lambda q, kv_cache: (q, kv_cache),
+        q,
+        kv_cache,
     )
     if chunk_prefill_size is not None:
         # Prefill-only

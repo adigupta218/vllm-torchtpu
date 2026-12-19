@@ -38,16 +38,29 @@ def _blocks(num_kv_heads, max_num_tokens, case):
     return b["bq_sz"], b["bkv_sz"], b["bq_csz"], b["bkv_csz"]
 
 
-@pytest.mark.parametrize("max_num_tokens", [2048, 8192])
-def test_mixed_one_kv_head_large_bucket_takes_larger_q_block(max_num_tokens):
-    assert _blocks(1, max_num_tokens, K.RpaCase.MIXED) == (512, 2048, 64, 512)
+@pytest.mark.parametrize(
+    "max_num_tokens, want_bq_sz",
+    [
+        (1024, 512),
+        (1280, 640),
+        (1536, 768),
+        (2048, 512),
+        (5120, 512),
+        (6144, 512),
+        (8192, 512),
+    ],
+)
+def test_mixed_one_kv_head_large_bucket_takes_larger_q_block(
+    max_num_tokens, want_bq_sz
+):
+    assert _blocks(1, max_num_tokens, K.RpaCase.MIXED) == (want_bq_sz, 2048, 64, 512)
 
 
 @pytest.mark.parametrize(
     "num_kv_heads, max_num_tokens, case",
     [
         (2, 8192, K.RpaCase.MIXED),
-        (1, 1024, K.RpaCase.MIXED),
+        (1, 512, K.RpaCase.MIXED),
         (1, 8192, K.RpaCase.PREFILL),
     ],
 )
