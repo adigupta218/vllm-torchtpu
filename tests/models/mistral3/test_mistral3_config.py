@@ -19,6 +19,7 @@ import pytest
 import vllm.model_executor.models.config as models_config_mod
 from vllm.config import VllmConfig
 
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.models.mistral3 import register
 from vllm_torchtpu.worker import cpu_pinning
 
@@ -52,12 +53,51 @@ def test_hook_turns_on_cpu_pinning():
     VllmConfig.try_verify_and_update_config(vllm_config)
 
     assert cpu_pinning.enabled(vllm_config) is True
+    opts = compile_options.get(vllm_config)
+    assert opts.fast_compiled_call is True
+    assert opts.prefill_nd_hier_dual_sc_rs is True
+    assert opts.prefill_fusions_buffering_level == 3
 
 
 @pytest.mark.usefixtures("registered")
 def test_hook_keeps_the_users_values():
-    vllm_config = _vllm_config({cpu_pinning.KEY: False})
+    vllm_config = _vllm_config(
+        {
+            cpu_pinning.KEY: False,
+            compile_options.SECTION: {
+                "fast_compiled_call": False,
+                "prefill_nd_hier_dual_sc_rs": False,
+                "prefill_fusions_buffering_level": 0,
+            },
+        }
+    )
 
     VllmConfig.try_verify_and_update_config(vllm_config)
 
     assert cpu_pinning.enabled(vllm_config) is False
+    opts = compile_options.get(vllm_config)
+    assert opts.fast_compiled_call is False
+    assert opts.prefill_nd_hier_dual_sc_rs is False
+    assert opts.prefill_fusions_buffering_level == 0
+
+
+@pytest.mark.usefixtures("registered")
+def test_hook_populates_empty_tpu_compile_section():
+    vllm_config = _vllm_config({compile_options.SECTION: {}})
+
+    VllmConfig.try_verify_and_update_config(vllm_config)
+
+    opts = compile_options.get(vllm_config)
+    assert opts.fast_compiled_call is True
+    assert opts.prefill_nd_hier_dual_sc_rs is True
+    assert opts.prefill_fusions_buffering_level == 3
+
+
+@pytest.mark.usefixtures("registered")
+def test_hook_leaves_malformed_tpu_compile_section_for_validation():
+    vllm_config = _vllm_config({compile_options.SECTION: "on"})
+
+    VllmConfig.try_verify_and_update_config(vllm_config)
+
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        compile_options.get(vllm_config)

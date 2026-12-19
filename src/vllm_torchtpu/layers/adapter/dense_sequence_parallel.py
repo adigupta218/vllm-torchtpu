@@ -20,10 +20,14 @@ per-token ops on `num_tokens // tp_size` tokens per rank, and all-gathers the
 1-byte FP8 activations and f32 row scales for the next column-parallel linear.
 """
 
+from collections.abc import Callable
 from typing import cast
 
 import torch
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_reduce_scatter,
+)
 from vllm.model_executor.layers.linear import LinearBase
 
 from vllm_torchtpu import env_override
@@ -115,11 +119,51 @@ def replicated_tokens(
     return torch.index_select(narrowed.unsqueeze(0), 0, tp_rank * 0).squeeze(0)
 
 
+def _uses_sp_nd_collectives(x: torch.Tensor) -> bool:
+    if x.ndim != 2:
+        return False
+    from vllm_torchtpu.distributed import small_all_reduce
+
+    if not small_all_reduce.sp_collectives_armed():
+        return False
+    from vllm.distributed import get_tp_group
+
+    ranks = tuple(int(r) for r in get_tp_group().ranks)
+    return small_all_reduce.sp_collectives_supported(ranks)
+
+
 def all_gather_tokens(
     x_shard: torch.Tensor, num_tokens: int | torch.SymInt
 ) -> torch.Tensor:
-    """All-gathers token shards across TP ranks, preserving symbolic `num_tokens`."""
+    """All-gathers token shards across TP ranks, preserving symbolic `num_tokens`.
+
+    When ascending-device-id `jax.shard_map` SP collectives are armed on the
+    small-all-reduce mesh, routes through `pallas::sp_nd_all_gather` so XLA
+    emits a native ascending-replica-group 2D/ND SparseCore all-gather.
+    """
+    if _uses_sp_nd_collectives(x_shard):
+        from vllm_torchtpu.distributed import small_all_reduce
+
+        return small_all_reduce.sp_all_gather(x_shard).narrow(0, 0, num_tokens)
     return tensor_model_parallel_all_gather(x_shard, 0).narrow(0, 0, num_tokens)
+
+
+def reduce_scatter_tokens(
+    x: torch.Tensor,
+    fallback: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Reduce-scatters token rows across TP ranks along dim 0.
+
+    When ascending-device-id `jax.shard_map` SP collectives are armed on the
+    small-all-reduce mesh, routes through `pallas::sp_nd_reduce_scatter` so XLA
+    emits a native ascending-replica-group 2D/ND SparseCore reduce-scatter.
+    """
+    if _uses_sp_nd_collectives(x):
+        from vllm_torchtpu.distributed import small_all_reduce
+
+        return small_all_reduce.sp_reduce_scatter(x)
+    fn = tensor_model_parallel_reduce_scatter if fallback is None else fallback
+    return fn(x, 0)
 
 
 def apply_prequantized_fp8_linear(
@@ -133,19 +177,40 @@ def apply_prequantized_fp8_linear(
     return quant_method.apply_prequantized(linear, x_q, x_scale)
 
 
+def _uses_fused_scale_gather(packed: bool) -> bool:
+    if not packed:
+        return False
+    from vllm_torchtpu.distributed import small_all_reduce
+
+    if not small_all_reduce.pair_prequant_scale_gather_armed():
+        return False
+    from vllm.distributed import get_tp_group
+
+    ranks = tuple(int(r) for r in get_tp_group().ranks)
+    return small_all_reduce.pair_prequant_scale_gather_supported(ranks)
+
+
 def quantize_all_gather(
     x_shard: torch.Tensor, num_tokens: int | torch.SymInt
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantizes `x_shard` to FP8 and all-gathers the rows (as byte pairs when
     `_gathers_fp8_as_pairs`) and their scales across TP, for
-    `apply_prequantized_fp8_linear`."""
+    `apply_prequantized_fp8_linear`.
+
+    When the collective pair-prequant kernel is armed on packed activations,
+    skips the synchronous TensorCore `x_scale` all-gather and returns this
+    rank's local `x_scale_shard` so the Pallas matmul gathers scales via
+    1-round VMEM remote DMAs overlapped with unpack and the first GEMM tile,
+    keeping `x_p` byte-identical.
+    """
+    packed = _gathers_fp8_as_pairs(num_tokens, x_shard.shape[-1])
     x_q_shard, x_scale_shard = fp8_linear_op.quantize_fp8_activations(
-        x_shard, packed=_gathers_fp8_as_pairs(num_tokens, x_shard.shape[-1])
+        x_shard, packed=packed
     )
-    return (
-        all_gather_tokens(x_q_shard, num_tokens),
-        all_gather_tokens(x_scale_shard, num_tokens),
-    )
+    gathered_x = all_gather_tokens(x_q_shard, num_tokens)
+    if _uses_fused_scale_gather(packed):
+        return gathered_x, x_scale_shard
+    return gathered_x, all_gather_tokens(x_scale_shard, num_tokens)
 
 
 def quantize_all_gather_linear(

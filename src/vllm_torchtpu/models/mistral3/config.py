@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
@@ -31,12 +32,30 @@ if TYPE_CHECKING:
 
 
 def apply_defaults(vllm_config: VllmConfig) -> None:
-    """Worker CPU pinning (``cpu_pinning``): at 16 concurrent decodes the
-    busiest rank's host loop is within ~0.25 ms of the device step, and two of
-    the eight ranks ran it 0.7-1.0 ms slower than the others for the same
-    work."""
+    """Apply Mistral 3 default ``additional_config`` settings without
+    overriding explicit user values.
+
+    - Worker CPU pinning (``cpu_pinning``): at 16 concurrent decodes the
+      busiest rank's host loop is within ~0.25 ms of the device step, and two
+      of the eight ranks ran it 0.7-1.0 ms slower than the others for the same
+      work.
+    - Guard-checked direct dispatch (``tpu_compile.fast_compiled_call``): skips
+      Dynamo's per-call frame evaluation on cached ``@tpu_compile`` /
+      ``@helper_compile`` calls to reduce host-loop overhead during decode.
+    """
     additional = cast("dict[str, Any]", vllm_config.additional_config)
     additional.setdefault(cpu_pinning.KEY, True)
+    defaults = {
+        "fast_compiled_call": True,
+        "prefill_nd_hier_dual_sc_rs": True,
+        "prefill_fusions_buffering_level": 3,
+    }
+    tpu_compile = additional.get(compile_options.SECTION)
+    if tpu_compile is None:
+        additional[compile_options.SECTION] = dict(defaults)
+    elif isinstance(tpu_compile, dict):
+        for key, value in defaults.items():
+            tpu_compile.setdefault(key, value)
 
 
 class TPUMistral3ForConditionalGenerationConfig(VerifyAndUpdateConfig):

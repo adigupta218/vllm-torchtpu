@@ -61,6 +61,7 @@ runs between it and the attention.
 from __future__ import annotations
 
 import dataclasses
+from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
@@ -81,7 +82,9 @@ from vllm.model_executor.models.mistral import (
     MistralAttention,
     MistralDecoderLayer,
     MistralMLP,
+    MistralModel,
 )
+from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu import env_override, envs
 from vllm_torchtpu.compilation import shape_variants
@@ -122,6 +125,8 @@ logger = init_logger(__name__)
 
 _orig_layer_init = MistralDecoderLayer.__init__
 _orig_layer_forward = MistralDecoderLayer.forward
+_orig_model_init = MistralModel.__init__
+_orig_model_forward = MistralModel.forward
 
 _NUM_CHUNKS = 2
 _SC_ALL_REDUCE_MIN_BYTES_FLAG = (
@@ -133,7 +138,7 @@ _SC_ALL_REDUCE_MIN_BYTES_FLAG = (
 # SparseCore down to 1024 rows; below 2048 rows the per-chunk FP8 matmuls lose
 # more than the extra overlap gains.
 _SP_NUM_CHUNKS = 4
-_SP_CHUNK_MIN_TOKENS_PER_RANK = 256
+_SP_CHUNK_MIN_TOKENS_PER_RANK = 128
 
 
 def _sc_all_reduce_offload_min_bytes() -> int | None:
@@ -254,45 +259,97 @@ def _attention_input_views(
     )
 
 
+_ChunkMetadata = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+class _SharedChunkData(NamedTuple):
+    """Per-chunk `[cos | sin]` rows and cut attention metadata computed once on
+    the first sequence-parallel layer and carried to the remaining layers so
+    XLA's deduplicated prefill layer callee does not repeat `index_select` or
+    `query_rows_metadata` inside every layer."""
+
+    cos_sin: tuple[torch.Tensor, ...] | None
+    chunk_metadata: tuple[_ChunkMetadata, ...] | None
+
+
+def _same_rope(a: Any, b: Any) -> bool:
+    """Whether two rotary embedding modules produce identical `[cos | sin]`
+    rows for the same `(positions, dtype)` and lift the same cache buffer."""
+    if a is b:
+        return True
+    spec_a = getattr(a, "_in_graph_spec", None)
+    spec_b = getattr(b, "_in_graph_spec", None)
+    if spec_a is not None or spec_b is not None:
+        return spec_a == spec_b
+    cache_a = getattr(a, "cos_sin_cache", None)
+    cache_b = getattr(b, "cos_sin_cache", None)
+    return cache_a is not None and cache_a is cache_b
+
+
+def _chunk_metadata_key(attn: MistralAttention) -> tuple[Any, ...]:
+    """Attention-group key determining whether layers share one
+    `AttentionMetadata` (same KV cache spec and sliding window)."""
+    attn_layer = getattr(attn, "attn", None)
+    impl = getattr(attn_layer, "impl", None)
+    return (
+        getattr(attn_layer, "sliding_window", getattr(impl, "sliding_window", None)),
+        getattr(attn_layer, "attn_type", None),
+        getattr(attn_layer, "num_kv_heads", getattr(attn, "num_kv_heads", None)),
+        getattr(attn_layer, "head_size", getattr(attn, "head_dim", None)),
+        getattr(attn_layer, "kv_cache_dtype", None),
+    )
+
+
 def _chunk_attention(
     attn: MistralAttention,
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    positions: torch.Tensor,
+    positions: torch.Tensor | None,
     block: int,
-) -> torch.Tensor:
+    chunk_metadata: _ChunkMetadata | None = None,
+) -> tuple[torch.Tensor, _ChunkMetadata]:
     """Attention of row block `block` of the step, whose queries, keys and
     values are `q`, `k` and `v` and whose positions are `positions`: the
     backend's kernel on the step's metadata cut to those rows
-    (`query_rows_metadata`). Run in row order."""
+    (`query_rows_metadata`). Run in row order.
+
+    When `chunk_metadata` is supplied (computed once on the first layer and
+    carried across layers), reuses those cut metadata tensors instead of
+    re-running `query_rows_metadata` inside every layer.
+    """
     metadata, layer, kv_cache, _ = get_attention_context(attn.attn.layer_name)
-    # The other buckets' traces first use these graph inputs in the backend's
-    # kernel call (`PallasAttentionBackendImpl.forward`), in its argument
-    # order; use them so here too, so this trace lifts them in that order:
-    # shape_variants hands buckets only between traces with the same graph
-    # inputs. A block-major pool's kernel takes the bundle and the layer's
-    # index in place of the layer's cache.
-    bundle = get_vllm_model_wrapper_context().kv_cache_bundle
-    caches = (
-        (kv_cache,) if bundle is None else (bundle, layer.impl._bundle_layer_idx_tensor)
-    )
-    for t in (
-        *caches,
-        metadata.seq_lens,
-        metadata.block_tables,
-        metadata.query_start_loc,
-        metadata.request_distribution,
-    ):
-        t.view(t.shape)
-    seq_lens, block_tables, query_start_loc, distribution = query_rows_metadata(
-        metadata.seq_lens,
-        metadata.block_tables,
-        metadata.query_start_loc,
-        metadata.request_distribution,
-        positions,
-        block,
-    )
+    if chunk_metadata is None:
+        # The other buckets' traces first use these graph inputs in the
+        # backend's kernel call (`PallasAttentionBackendImpl.forward`), in its
+        # argument order; use them so here too, so this trace lifts them in
+        # that order: shape_variants hands buckets only between traces with the
+        # same graph inputs. A block-major pool's kernel takes the bundle and
+        # the layer's index in place of the layer's cache.
+        bundle = get_vllm_model_wrapper_context().kv_cache_bundle
+        caches = (
+            (kv_cache,)
+            if bundle is None
+            else (bundle, layer.impl._bundle_layer_idx_tensor)
+        )
+        for t in (
+            *caches,
+            metadata.seq_lens,
+            metadata.block_tables,
+            metadata.query_start_loc,
+            metadata.request_distribution,
+        ):
+            t.view(t.shape)
+        assert positions is not None
+        chunk_metadata = query_rows_metadata(
+            metadata.seq_lens,
+            metadata.block_tables,
+            metadata.query_start_loc,
+            metadata.request_distribution,
+            positions,
+            block,
+        )
+    seq_lens, block_tables, query_start_loc, distribution = chunk_metadata
     rows_metadata = dataclasses.replace(
         metadata,
         seq_lens=seq_lens,
@@ -300,7 +357,7 @@ def _chunk_attention(
         query_start_loc=query_start_loc,
         request_distribution=distribution,
     )
-    return layer.impl.forward(layer, q, k, v, kv_cache, rows_metadata)
+    return layer.impl.forward(layer, q, k, v, kv_cache, rows_metadata), chunk_metadata
 
 
 def _mlp_stream_sites(mlp: MistralMLP) -> bool:
@@ -529,6 +586,37 @@ def _mlp_runs_next_qkv(layer: MistralDecoderLayer) -> bool:
     )
 
 
+def _fuses_final_norm(layer: MistralDecoderLayer) -> bool:
+    """Whether the last layer's decode MLP call also runs the final all-reduce
+    and `MistralModel.norm` (`RMSNorm(residual + AR(down_proj))`) inside the
+    same Pallas call, skipping the standalone small_all_reduce and XLA final
+    norm."""
+    final_norm = getattr(layer, "_tpu_final_norm", None)
+    if final_norm is None or not cast("Any", layer)._tpu_sp_last:
+        return False
+    attn, mlp = layer.self_attn, layer.mlp
+    norm = layer.post_attention_layernorm
+    if (
+        not isinstance(final_norm, RMSNorm)
+        or not final_norm.has_weight
+        or final_norm.variance_size_override is not None
+        or final_norm.variance_epsilon != norm.variance_epsilon
+        or final_norm.weight.shape != norm.weight.shape
+        or final_norm.weight.dtype != norm.weight.dtype
+    ):
+        return False
+    kx = attn.o_proj.weight.shape[0] if _folds_o_proj(layer) else None
+    return small_all_reduce.norm_linear_supported(
+        tuple(int(r) for r in get_tp_group().ranks),
+        norm.variance_epsilon,
+        norm.weight.shape[0],
+        mlp.gate_up_proj.weight.shape[1],
+        mlp.down_proj.weight.shape[1],
+        kx,
+        final_norm=True,
+    )
+
+
 class _AttentionInputs(NamedTuple):
     """A layer's rotated q and k, with v, in the attention kernel's packed
     inputs (`rope_qkv_rows`' layouts), as the previous layer's MLP call
@@ -599,12 +687,15 @@ def _norm_linear_forward(
     )
     tail = None
     cos_sin = None
+    final_norm_weight = None
     if runs_next_qkv and not last:
         nxt = cast("Any", layer)._tpu_sp_next
         qkv_proj = nxt.self_attn.qkv_proj
         tail = (nxt.input_layernorm.weight, qkv_proj.weight, qkv_proj.weight_scale)
         if _mlp_ropes_next_qkv(layer):
             cos_sin = _cos_sin_rows(nxt.self_attn, positions, attn_out)
+    elif last and _fuses_final_norm(layer):
+        final_norm_weight = cast("Any", layer)._tpu_final_norm.weight
     outs = small_all_reduce.all_reduce_norm_linear(
         attn_out,
         residual,
@@ -613,12 +704,13 @@ def _norm_linear_forward(
         parts=parts and not last,
         tail=tail,
         cos_sin=cos_sin,
+        final_norm_weight=final_norm_weight,
     )
     if cos_sin is not None:
         q, kv, residual = outs
         return _AttentionInputs(q, kv), residual
     out, residual = outs
-    if last:
+    if last and final_norm_weight is None:
         out = tensor_model_parallel_all_reduce(out)
     return out, residual
 
@@ -720,6 +812,11 @@ class _ModelSequenceParallel:
     def __init__(self) -> None:
         self.enabled = True
         self.norm_linear = True
+        self.shared_chunk_rope = True
+        self.shared_chunk_metadata = True
+        self._first_rope: Any = None
+        self._first_qkv_dtype: Any = None
+        self._first_metadata_key: tuple[Any, ...] | None = None
 
 
 # The model whose layers are being built, and its last layer built: vLLM
@@ -766,8 +863,29 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
     else:
         _building.norm_linear = False
     layer._tpu_sp = _building
+    if self.layer_idx == 0 and _building.enabled:
+        small_all_reduce.request_sp_collectives(self)
     rope_inputs_ok = _ropes_into_attention_inputs(self.self_attn)
     layer._tpu_sp_rope_rows = _building.enabled and rope_inputs_ok
+    if rope_inputs_ok:
+        attn_qkv = getattr(self.self_attn, "qkv_proj", None)
+        qkv_dtype = getattr(attn_qkv, "params_dtype", None)
+        meta_key = _chunk_metadata_key(self.self_attn)
+        if _building._first_rope is None:
+            _building._first_rope = self.self_attn.rotary_emb
+            _building._first_qkv_dtype = qkv_dtype
+            _building._first_metadata_key = meta_key
+        else:
+            if (
+                not _same_rope(self.self_attn.rotary_emb, _building._first_rope)
+                or qkv_dtype != _building._first_qkv_dtype
+            ):
+                _building.shared_chunk_rope = False
+            if meta_key != _building._first_metadata_key:
+                _building.shared_chunk_metadata = False
+    else:
+        _building.shared_chunk_rope = False
+        _building.shared_chunk_metadata = False
     # Read by `_mlp_ropes_next_qkv`, with the geometry the tail call rotates.
     attn = self.self_attn
     layer._tpu_tail_rope = rope_inputs_ok and rope_inputs.supports_heads(
@@ -781,6 +899,43 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
             "(rope into attention inputs: %s).",
             layer._tpu_sp_rope_rows,
         )
+
+
+def _uses_sequence_parallel(layer: MistralDecoderLayer, num_tokens: int) -> bool:
+    """Whether this bucket runs `_sequence_parallel_forward`."""
+    return cast("Any", layer)._tpu_sp.enabled and (
+        dense_sequence_parallel.use_sequence_parallel(
+            num_tokens, layer.self_attn.o_proj.tp_size
+        )
+    )
+
+
+def _sp_fuses_final_norm(
+    layer: MistralDecoderLayer,
+    num_tokens: int,
+    num_chunks: int | None = None,
+) -> bool:
+    """Whether the last layer's chunked sequence-parallel forward runs
+    `MistralModel.norm` on each rank's token shard before all-gathering, so
+    only the normalized hidden states are gathered (halving the last layer's
+    all-gather volume and cutting final RMSNorm work by `tp_size`).
+
+    Gated on `num_chunks > 1` so 1-chunk SP buckets (1024/2048) stay on the
+    verified non-fused path while multi-chunk SP buckets (4096..8192) fuse the
+    final norm and halve Layer-87's all-gather width.
+    """
+    final_norm = getattr(layer, "_tpu_final_norm", None)
+    if (
+        final_norm is None
+        or not cast("Any", layer)._tpu_sp_last
+        or not isinstance(final_norm, RMSNorm)
+    ):
+        return False
+    if num_chunks is None:
+        if not _uses_sequence_parallel(layer, num_tokens):
+            return False
+        num_chunks = _sequence_parallel_chunks(layer, num_tokens)
+    return num_chunks > 1
 
 
 def _sequence_parallel_chunks(layer: MistralDecoderLayer, num_tokens: int) -> int:
@@ -800,7 +955,12 @@ def _sequence_parallel_chunks(layer: MistralDecoderLayer, num_tokens: int) -> in
 # The next layer's chunk 0, gathered by the layer before it: the gathered FP8
 # rows and scales of its input norm, and its residual.
 _NextChunk = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-_Residual = torch.Tensor | tuple[torch.Tensor, _NextChunk]
+_ChunkTuple = tuple[torch.Tensor, ...]
+_Residual = (
+    torch.Tensor
+    | tuple[_ChunkTuple, _ChunkTuple, _NextChunk]
+    | tuple[_ChunkTuple, _ChunkTuple, _NextChunk, _SharedChunkData]
+)
 
 
 def _sequence_parallel_forward(
@@ -819,18 +979,28 @@ def _sequence_parallel_forward(
     With chunks, every layer but the last also runs the next layer's input
     norm, quantization and all-gather of chunk 0 (once its own chunk 0 is
     reduce-scattered), before its last chunk's reduce-scatter, and returns
-    them with its residual: the SparseCore runs collectives one at a time, in
-    issue order, so that gather fills the SparseCore's wait for the last
-    chunk's MLP, and the next layer's first `qkv_proj` no longer waits behind
-    the last reduce-scatter."""
+    its chunk shards as tuples together with that gathered chunk 0 (and
+    layer-invariant hoisted chunk `cos_sin` / cut attention metadata when
+    homogeneous) inside `residual` (keeping `outputs[0]` as `hidden_states`):
+    the SparseCore runs collectives one at a time, in issue order, so chunk 0's
+    gather fills the SparseCore's wait for the last chunk's MLP, and passing
+    chunk tuples avoids concatenating and re-slicing shards across layers so
+    earlier chunks do not wait behind the previous layer's last
+    reduce-scatter."""
     attn = layer.self_attn
     mlp = layer.mlp
     tp_size = attn.o_proj.tp_size
     num_tokens = positions.shape[0]
     chunk_tokens = num_tokens // num_chunks
     carried: _NextChunk | None = None
+    hidden_in_chunks: _ChunkTuple | None = None
+    residual_in_chunks: _ChunkTuple | None = None
+    shared_chunks: _SharedChunkData | None = None
     if isinstance(residual, tuple):
-        residual, carried = residual
+        if len(residual) == 4:
+            hidden_in_chunks, residual_in_chunks, carried, shared_chunks = residual
+        else:
+            hidden_in_chunks, residual_in_chunks, carried = residual
     gathers_next = num_chunks > 1 and not cast("Any", layer)._tpu_sp_last
     hidden_chunks: list[torch.Tensor | None]
     if residual is None:
@@ -841,13 +1011,16 @@ def _sequence_parallel_forward(
         ]
         hidden_chunks = [layer.input_layernorm(r) for r in residuals]
     else:
+        if hidden_in_chunks is None or residual_in_chunks is None:
+            assert isinstance(residual, torch.Tensor)
+            hidden_in_chunks = _row_chunks(hidden_states, num_chunks)
+            residual_in_chunks = _row_chunks(residual, num_chunks)
+        else:
+            assert len(hidden_in_chunks) == num_chunks
+            assert len(residual_in_chunks) == num_chunks
         hidden_chunks, residuals = [], []
         for i, (h, r) in enumerate(
-            zip(
-                _row_chunks(hidden_states, num_chunks),
-                _row_chunks(residual, num_chunks),
-                strict=True,
-            )
+            zip(hidden_in_chunks, residual_in_chunks, strict=True)
         ):
             if i == 0 and carried is not None:
                 hidden_chunks.append(None)
@@ -866,7 +1039,20 @@ def _sequence_parallel_forward(
             chunk_tokens, attn.num_heads, attn.num_kv_heads, attn.head_dim
         )
     )
+    sp = getattr(layer, "_tpu_sp", None)
+    share_rope = bool(sp is not None and sp.shared_chunk_rope)
+    share_meta = bool(sp is not None and sp.shared_chunk_metadata)
     attn_chunks: list[torch.Tensor] = []
+    built_cos_sin: list[torch.Tensor] | None = (
+        []
+        if rope_rows and gathers_next and share_rope and shared_chunks is None
+        else None
+    )
+    built_chunk_meta: list[_ChunkMetadata] | None = (
+        []
+        if rope_rows and gathers_next and share_meta and shared_chunks is None
+        else None
+    )
     for i, h in enumerate(hidden_chunks):
         if h is None:
             assert carried is not None
@@ -892,17 +1078,50 @@ def _sequence_parallel_forward(
         # while the next chunk's all-gather is in flight. `positions` is cut
         # only here: vLLM's split graph orders its inputs by first use, and
         # every other trace first uses it after the qkv weights.
-        chunk_positions = _row_chunk(positions, num_chunks, i)
-        cos_sin = _cos_sin_rows(attn, chunk_positions, qkv)
+        cached_cos_sin = (
+            shared_chunks.cos_sin[i]
+            if shared_chunks is not None and shared_chunks.cos_sin is not None
+            else None
+        )
+        cached_meta = (
+            shared_chunks.chunk_metadata[i]
+            if shared_chunks is not None and shared_chunks.chunk_metadata is not None
+            else None
+        )
+        chunk_positions: torch.Tensor | None = None
+        if cached_cos_sin is not None:
+            spec = getattr(attn.rotary_emb, "_in_graph_spec", None)
+            expected_dtype = (
+                qkv.dtype
+                if spec is None or spec.match_query_dtype
+                else spec.cache_dtype
+            )
+            if cached_cos_sin.dtype == expected_dtype:
+                cos_sin = cached_cos_sin
+            else:
+                chunk_positions = _row_chunk(positions, num_chunks, i)
+                cos_sin = _cos_sin_rows(attn, chunk_positions, qkv)
+        else:
+            chunk_positions = _row_chunk(positions, num_chunks, i)
+            cos_sin = _cos_sin_rows(attn, chunk_positions, qkv)
+        if built_cos_sin is not None:
+            built_cos_sin.append(cos_sin)
         # Each chunk's attention runs on its own query rows (its keys follow
         # the earlier chunks' in the cache), so a chunk's o_proj and
         # reduce-scatter need only its own rows of the previous layer.
         attn_inputs = rope_qkv_rows(qkv, cos_sin, None, 0, 1)
-        attn_chunks.append(
-            _chunk_attention(
-                attn, *_attention_input_views(*attn_inputs), chunk_positions, i
-            )
+        if cached_meta is None and chunk_positions is None:
+            chunk_positions = _row_chunk(positions, num_chunks, i)
+        attn_out, chunk_meta = _chunk_attention(
+            attn,
+            *_attention_input_views(*attn_inputs),
+            chunk_positions,
+            i,
+            cached_meta,
         )
+        attn_chunks.append(attn_out)
+        if built_chunk_meta is not None:
+            built_chunk_meta.append(chunk_meta)
     if not rope_rows:
         attn_chunks = list(
             _row_chunks(
@@ -928,7 +1147,9 @@ def _sequence_parallel_forward(
             # (and the attention of the chunks after it) on the SparseCore.
             assert rows_prev is not None
             partial = ordered_after(partial, rows_prev)
-        h = tensor_model_parallel_reduce_scatter(partial, 0)
+        h = dense_sequence_parallel.reduce_scatter_tokens(
+            partial, fallback=tensor_model_parallel_reduce_scatter
+        )
         if rope_rows and i < num_chunks - 2:
             # Its rows are used after the next chunk's attention, so the
             # reduce-scatter runs beside that attention rather than the
@@ -956,7 +1177,11 @@ def _sequence_parallel_forward(
             # ... and that gather goes to the SparseCore before this
             # reduce-scatter.
             partial = ordered_after(partial, next_chunk[0])
-        outputs.append(tensor_model_parallel_reduce_scatter(partial, 0))
+        outputs.append(
+            dense_sequence_parallel.reduce_scatter_tokens(
+                partial, fallback=tensor_model_parallel_reduce_scatter
+            )
+        )
         if i == 0 and gathers_next:
             nxt = cast("Any", layer)._tpu_sp_next
             next_h, next_residual = nxt.input_layernorm(outputs[0], residuals[0])
@@ -967,7 +1192,42 @@ def _sequence_parallel_forward(
     if not cast("Any", layer)._tpu_sp_last:
         if next_chunk is None:
             return torch.cat(outputs), torch.cat(residuals)
-        return torch.cat(outputs), (torch.cat(residuals), next_chunk)
+        next_shared = shared_chunks
+        if next_shared is None and (
+            built_cos_sin is not None or built_chunk_meta is not None
+        ):
+            next_shared = _SharedChunkData(
+                cos_sin=tuple(built_cos_sin) if built_cos_sin is not None else None,
+                chunk_metadata=(
+                    tuple(built_chunk_meta) if built_chunk_meta is not None else None
+                ),
+            )
+        if next_shared is not None:
+            return outputs[0], (
+                tuple(outputs),
+                tuple(residuals),
+                next_chunk,
+                next_shared,
+            )
+        return outputs[0], (tuple(outputs), tuple(residuals), next_chunk)
+    if _sp_fuses_final_norm(layer, num_tokens, num_chunks):
+        # Run `MistralModel.norm` on each rank's 1/tp_size token shard before
+        # gathering, so only the normalized rows cross ICI (half the volume,
+        # and 1/tp_size the final RMSNorm work). Chunks 0..n-2 normalize on
+        # the TensorCore while the last reduce-scatter finishes on the
+        # SparseCore; each gather still waits for `outputs[-1]` so it does not
+        # contend with that reduce-scatter. Keep `torch.cat(gathered)`
+        # unconditionally to preserve `shape_variants` placeholder parity.
+        final_norm = cast("RMSNorm", cast("Any", layer)._tpu_final_norm)
+        gathered = []
+        for h, r in zip(outputs, residuals, strict=True):
+            normed, _ = final_norm(h, r)
+            normed = ordered_after(normed, outputs[-1])
+            gathered.append(
+                dense_sequence_parallel.all_gather_tokens(normed, chunk_tokens)
+            )
+        hidden_states = torch.cat(gathered)
+        return hidden_states, hidden_states
     # One all-gather a chunk for both: the final norm adds them itself. With
     # chunks, each starts after the last chunk's reduce-scatter, rather than
     # sharing the SparseCore with it.
@@ -992,10 +1252,7 @@ def _forward(
 ) -> tuple[torch.Tensor, _Residual]:
     layer = cast("Any", self)
     num_tokens = positions.shape[0]
-    tp_size = self.self_attn.o_proj.tp_size
-    if layer._tpu_sp.enabled and dense_sequence_parallel.use_sequence_parallel(
-        num_tokens, tp_size
-    ):
+    if _uses_sequence_parallel(self, num_tokens):
         num_chunks = _sequence_parallel_chunks(self, num_tokens)
         return _sequence_parallel_forward(
             self, positions, hidden_states, residual, num_chunks
@@ -1021,12 +1278,80 @@ def _forward(
     return _chunked_forward(self, positions, hidden_states, residual, num_chunks)
 
 
+def _patched_model_init(self: MistralModel, *args: Any, **kwargs: Any) -> None:
+    _orig_model_init(self, *args, **kwargs)
+    if (
+        self.end_layer > self.start_layer
+        and isinstance(self.norm, RMSNorm)
+        and not getattr(self, "aux_hidden_state_layers", ())
+    ):
+        last_layer = self.layers[self.end_layer - 1]
+        # Read by `_norm_linear_forward` and `_sequence_parallel_forward` on the
+        # last layer to fuse `self.norm`; kept out of the module tree so
+        # `self.norm` keeps its single parameter path (`model.norm.weight`).
+        last_layer.__dict__["_tpu_final_norm"] = self.norm
+
+
+def _patched_model_forward(
+    self: MistralModel,
+    input_ids: torch.Tensor | None,
+    positions: torch.Tensor,
+    intermediate_tensors: IntermediateTensors | None = None,
+    inputs_embeds: torch.Tensor | None = None,
+    t_cond: torch.Tensor | None = None,
+    **extra_layer_kwargs: object,
+) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+    if (
+        intermediate_tensors is None
+        and not getattr(self, "aux_hidden_state_layers", ())
+        and self.end_layer > self.start_layer
+    ):
+        last_layer = cast("MistralDecoderLayer", self.layers[self.end_layer - 1])
+        if getattr(last_layer, "_tpu_final_norm", None) is not None:
+            # Run `embed_input_ids` and the layer loop before inspecting
+            # `positions.shape[0]` so Dynamo never lifts `positions`'s SymInt
+            # ahead of `embed_input_ids` (preserving identical `shape_variants`
+            # input signatures across all 4 AOT traces).
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            else:
+                assert input_ids is not None
+                hidden_states = self.embed_input_ids(input_ids)
+            residual: Any = None
+            layer_kwargs: dict[str, Any] = dict(extra_layer_kwargs)
+            if t_cond is not None:
+                layer_kwargs["t_cond"] = t_cond
+            for layer in islice(self.layers, self.start_layer, self.end_layer):
+                hidden_states, residual = layer(
+                    positions, hidden_states, residual, **layer_kwargs
+                )
+            num_tokens = positions.shape[0]
+            fused_final_norm = (
+                _uses_norm_linear(last_layer, num_tokens)
+                and _fuses_final_norm(last_layer)
+            ) or _sp_fuses_final_norm(last_layer, num_tokens)
+            if not fused_final_norm:
+                hidden_states, _ = self.norm(hidden_states, residual)
+            return hidden_states
+    return _orig_model_forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors,
+        inputs_embeds,
+        t_cond=t_cond,
+        **extra_layer_kwargs,
+    )
+
+
 def maybe_patch_mistral3(model_config: ModelConfig | None = None) -> bool | None:
-    """Patches `MistralDecoderLayer` for Mistral 3 text models."""
+    """Patches `MistralDecoderLayer` and `MistralModel` for Mistral 3 text models."""
     if model_config is None or model_config.hf_text_config.model_type != "ministral3":
         return False
     MistralDecoderLayer.__init__ = _patched_layer_init
     MistralDecoderLayer.forward = _forward
+    MistralModel.__init__ = _patched_model_init
+    MistralModel.forward = _patched_model_forward
     logger.info(
         "Applied TPU patch: Mistral 3 sequence parallelism / chunked residual "
         "all-reduce overlap."

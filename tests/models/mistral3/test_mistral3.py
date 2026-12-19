@@ -375,7 +375,11 @@ def _shard_row_parallel(layer, world: int) -> None:
 
 
 def _sp_rank_view(
-    layer, rank: int, last: bool, nxt: SimpleNamespace | None = None
+    layer,
+    rank: int,
+    last: bool,
+    nxt: SimpleNamespace | None = None,
+    final_norm: torch.nn.Module | None = None,
 ) -> SimpleNamespace:
     """What `_sequence_parallel_forward` reads of rank `rank`'s layer, whose
     next layer's view is `nxt`."""
@@ -386,6 +390,7 @@ def _sp_rank_view(
         post_attention_layernorm=layer.post_attention_layernorm,
         _tpu_sp_last=last,
         _tpu_sp_next=nxt,
+        _tpu_final_norm=final_norm,
         _tpu_sp_tp_rank=torch.tensor([rank], dtype=torch.int32),
         # `rope_qkv_rows` is a TPU kernel.
         _tpu_sp_rope_rows=False,
@@ -495,10 +500,16 @@ def test_sequence_parallel_forward_matches_upstream(
             h_out, r_out = patch_module._sequence_parallel_forward(
                 rank_layer, positions, h_in, r_in, num_chunks
             )
-        # With chunks, a layer but the last hands the next one its chunk 0
-        # with the residual (test_sequence_parallel_next_chunk_matches_upstream).
+        # With chunks, a layer but the last hands the next one its chunk
+        # shards and chunk 0 with the residual
+        # (test_sequence_parallel_next_chunk_matches_upstream).
         assert isinstance(r_out, tuple) == (num_chunks > 1 and not last_layer)
-        return h_out, r_out[0] if isinstance(r_out, tuple) else r_out
+        if isinstance(r_out, tuple):
+            h_chunks, r_chunks, _ = r_out
+            assert h_out is h_chunks[0]
+            assert len(h_chunks) == len(r_chunks) == num_chunks
+            return torch.cat(h_chunks), torch.cat(r_chunks)
+        return h_out, r_out
 
     results = _run_ranks(group, world, run)
     for i, w in enumerate(want):
@@ -554,6 +565,10 @@ def test_sequence_parallel_next_chunk_matches_upstream(
                     view, positions, *x, num_chunks
                 )
                 assert isinstance(x[1], tuple) == (k < len(views) - 1)
+                if isinstance(x[1], tuple):
+                    h_chunks, r_chunks, _ = x[1]
+                    assert x[0] is h_chunks[0]
+                    assert len(h_chunks) == len(r_chunks) == num_chunks
         return x
 
     results = _run_ranks(group, world, run)
@@ -713,7 +728,17 @@ def test_model_runs_sequence_parallel_on_every_layer_or_none(
 
 @pytest.mark.parametrize(
     "tokens, tp_size, chunks",
-    [(8192, 8, 4), (4096, 8, 1), (8192, 16, 1), (8200, 8, 1), (16384, 16, 4)],
+    [
+        (8192, 8, 4),
+        (6144, 8, 4),
+        (5120, 8, 4),
+        (4096, 8, 4),
+        (2048, 8, 1),
+        (8192, 16, 4),
+        (4096, 16, 1),
+        (8200, 8, 1),
+        (16384, 16, 4),
+    ],
 )
 def test_sequence_parallel_chunks(tokens, tp_size, chunks):
     layer = SimpleNamespace(
@@ -901,3 +926,374 @@ def test_decode_tail_hands_rotated_inputs_to_the_next_attention(
     q, k, v = layer.self_attn.attn.seen
     want_q, want_k, want_v = patch_module._attention_input_views(q_packed, kv_packed)
     assert torch.equal(q, want_q) and torch.equal(k, want_k) and torch.equal(v, want_v)
+
+
+@pytest.mark.parametrize(
+    "share_rope, share_meta, expected_rope_calls, expected_meta_calls",
+    [
+        pytest.param(True, True, 4, 4, id="both_shared"),
+        pytest.param(False, False, 12, 12, id="neither_shared"),
+        pytest.param(True, False, 4, 12, id="rope_only_shared"),
+        pytest.param(False, True, 12, 4, id="meta_only_shared"),
+    ],
+)
+def test_sequence_parallel_hoists_chunk_cos_sin_and_metadata_across_layers(
+    tiny_text_model,
+    monkeypatch,
+    share_rope,
+    share_meta,
+    expected_rope_calls,
+    expected_meta_calls,
+):
+    """With `rope_rows=True` and homogeneous layers, `_cos_sin_rows` and
+    `query_rows_metadata` run once per chunk on layer 0 and the exact same
+    tensors are carried through `residual` alongside the inter-layer chunk
+    tuples to layers 1..N-1 (and through Layer-87 sharded final norm)."""
+    import dataclasses
+
+    model, config, vllm_config = tiny_text_model
+    world = 2
+    num_chunks = 4
+    first, gen = _seeded_layer(model, 0, seed=0)
+    second, _ = _seeded_layer(model, 1, seed=1)
+    layers = (first, second, first)
+    final_norm = model.model.norm.float()
+    with torch.no_grad():
+        final_norm.weight.copy_(torch.randn(final_norm.weight.shape, generator=gen))
+    tokens, h = 16, config.hidden_size
+    positions = torch.arange(tokens)
+    hidden = torch.randn(tokens, h, generator=gen)
+
+    group = _sp_test_group(monkeypatch, world)
+    for layer in (first, second):
+        _shard_row_parallel(layer, world)
+    monkeypatch.setattr(patch_module.rope_inputs, "supports", lambda *args: True)
+
+    @dataclasses.dataclass
+    class _FakeMetadata:
+        seq_lens: torch.Tensor
+        block_tables: torch.Tensor
+        query_start_loc: torch.Tensor
+        request_distribution: torch.Tensor
+
+    base_meta = _FakeMetadata(
+        seq_lens=torch.ones(2, dtype=torch.int32),
+        block_tables=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+    )
+
+    rope_calls = []
+    meta_calls = []
+    seen_cos_sin = []
+    seen_meta = []
+    lock = threading.Lock()
+
+    def fake_cos_sin(attn, pos, qkv):
+        out = torch.full((pos.shape[0], attn.head_dim), float(pos[0]), dtype=qkv.dtype)
+        with lock:
+            rope_calls.append(out)
+        return out
+
+    def fake_rope_qkv(qkv, cos_sin, buffers, block, num_blocks):
+        with lock:
+            seen_cos_sin.append(cos_sin)
+        q_heads = first.self_attn.num_heads
+        kv_heads = first.self_attn.num_kv_heads
+        d = first.self_attn.head_dim
+        q, k, v = qkv.split([q_heads * d, kv_heads * d, kv_heads * d], dim=-1)
+        q_packed = q.view(1, qkv.shape[0], q_heads // 2, 2, d)
+        kv_packed = torch.stack([k[:, :d], v[:, :d]], dim=1).view(qkv.shape[0], 1, 2, d)
+        return q_packed, kv_packed
+
+    def fake_query_rows_metadata(
+        seq_lens, block_tables, query_start_loc, distribution, pos, block
+    ):
+        out = (
+            seq_lens + block,
+            block_tables + block,
+            query_start_loc + block,
+            distribution + block,
+        )
+        with lock:
+            meta_calls.append((block, out))
+        return out
+
+    class _FakeAttnImpl:
+        def forward(self, attn_layer, q, k, v, kv_cache, rows_metadata):
+            with lock:
+                seen_meta.append(
+                    (
+                        rows_metadata.seq_lens,
+                        rows_metadata.block_tables,
+                        rows_metadata.query_start_loc,
+                        rows_metadata.request_distribution,
+                    )
+                )
+            return q
+
+    fake_attn_layer = SimpleNamespace(impl=_FakeAttnImpl())
+    fake_kv_cache = torch.zeros(1)
+    monkeypatch.setattr(patch_module, "_cos_sin_rows", fake_cos_sin)
+    monkeypatch.setattr(patch_module, "rope_qkv_rows", fake_rope_qkv)
+    monkeypatch.setattr(patch_module, "query_rows_metadata", fake_query_rows_metadata)
+    monkeypatch.setattr(
+        patch_module,
+        "get_attention_context",
+        lambda name: (base_meta, fake_attn_layer, fake_kv_cache, None),
+    )
+    monkeypatch.setattr(
+        patch_module,
+        "get_vllm_model_wrapper_context",
+        lambda: SimpleNamespace(kv_cache_bundle=None),
+    )
+
+    model_sp = patch_module._ModelSequenceParallel()
+    model_sp.shared_chunk_rope = share_rope
+    model_sp.shared_chunk_metadata = share_meta
+
+    def run(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+        views: list[SimpleNamespace] = []
+        for k, layer in reversed(list(enumerate(layers))):
+            last = k == len(layers) - 1
+            layer.self_attn.attn.layer_name = f"layers.{k}.self_attn.attn"
+            v = _sp_rank_view(
+                layer,
+                rank,
+                last,
+                None if last else views[0],
+                final_norm=final_norm if last else None,
+            )
+            v._tpu_sp = model_sp
+            v._tpu_sp_rope_rows = True
+            views.insert(0, v)
+        x: tuple = (hidden, None)
+        with set_current_vllm_config(vllm_config), torch.no_grad():
+            for k, view in enumerate(views):
+                x = patch_module._sequence_parallel_forward(
+                    view, positions, *x, num_chunks
+                )
+                assert isinstance(x[1], tuple) == (k < len(views) - 1)
+                if k < len(views) - 1:
+                    assert len(x[1]) == (4 if (share_rope or share_meta) else 3)
+                    h_chunks, r_chunks = x[1][0], x[1][1]
+                    assert x[0] is h_chunks[0]
+                    assert len(h_chunks) == len(r_chunks) == num_chunks
+        assert isinstance(x[0], torch.Tensor) and isinstance(x[1], torch.Tensor)
+        assert x[0] is x[1]
+        return x
+
+    _run_ranks(group, world, run)
+    # `world` threads each ran `len(layers)` layers x `num_chunks` chunks.
+    assert len(rope_calls) == world * expected_rope_calls
+    assert len(meta_calls) == world * expected_meta_calls
+    assert len(seen_cos_sin) == world * len(layers) * num_chunks
+    assert len(seen_meta) == world * len(layers) * num_chunks
+    if share_rope:
+        assert len({id(t) for t in seen_cos_sin}) == world * num_chunks
+    if share_meta:
+        assert len({tuple(id(t) for t in m) for m in seen_meta}) == world * num_chunks
+
+
+def test_patched_layer_init_detects_shared_chunk_inputs(tiny_text_model, monkeypatch):
+    """`_patched_layer_init` enables sharing iff every layer shares the same
+    rotary embedding, qkv dtype, and attention metadata group."""
+    _, _, vllm_config = tiny_text_model
+    monkeypatch.setattr(patch_module, "_building", None)
+    monkeypatch.setattr(patch_module, "_supports_sequence_parallel", lambda layer: True)
+    monkeypatch.setattr(
+        patch_module, "_ropes_into_attention_inputs", lambda attn: True
+    )
+    monkeypatch.setattr(patch_module.rope_inputs, "supports_heads", lambda *a: False)
+
+    def build_model(ropes, sliding_windows):
+        def fake_init(self, layer_idx):
+            self.layer_idx = layer_idx
+            self.self_attn = SimpleNamespace(
+                o_proj=SimpleNamespace(tp_rank=0),
+                qkv_proj=SimpleNamespace(params_dtype=BF16),
+                rotary_emb=ropes[layer_idx],
+                attn=SimpleNamespace(
+                    sliding_window=sliding_windows[layer_idx],
+                    attn_type="decoder",
+                    num_kv_heads=1,
+                    head_size=128,
+                    kv_cache_dtype="auto",
+                ),
+                num_heads=12,
+                num_kv_heads=1,
+                head_dim=128,
+            )
+            self.input_layernorm = SimpleNamespace(weight=torch.zeros(1))
+            self.post_attention_layernorm = SimpleNamespace(weight=torch.zeros(1))
+
+        monkeypatch.setattr(patch_module, "_orig_layer_init", fake_init)
+        layers = []
+        for i in range(len(ropes)):
+            layer = torch.nn.Module()
+            with set_current_vllm_config(vllm_config):
+                patch_module._patched_layer_init(layer, i)
+            layers.append(layer)
+        return layers[0]._tpu_sp
+
+    shared_rope = SimpleNamespace(cos_sin_cache=torch.zeros(4, 128))
+    other_rope = SimpleNamespace(cos_sin_cache=torch.zeros(4, 128))
+
+    sp_same = build_model([shared_rope, shared_rope], [None, None])
+    assert sp_same.shared_chunk_rope and sp_same.shared_chunk_metadata
+
+    sp_diff_rope = build_model([shared_rope, other_rope], [None, None])
+    assert not sp_diff_rope.shared_chunk_rope and sp_diff_rope.shared_chunk_metadata
+
+    sp_diff_meta = build_model([shared_rope, shared_rope], [None, 4096])
+    assert sp_diff_meta.shared_chunk_rope and not sp_diff_meta.shared_chunk_metadata
+
+
+@pytest.mark.parametrize("first_layer", [True, False])
+@pytest.mark.parametrize("num_chunks", [1, 2, 4])
+def test_sequence_parallel_last_layer_fuses_final_norm_matches_upstream(
+    tiny_text_model, monkeypatch, first_layer, num_chunks
+):
+    """When `_tpu_final_norm` is attached to the last SP layer, multi-chunk SP
+    (`num_chunks > 1`) normalizes each rank's token shard before all-gathering
+    only H columns (half the ICI volume of `[h, r]`), while 1-chunk SP stays on
+    the non-fused `[h, r]` path."""
+    model, config, vllm_config = tiny_text_model
+    world = 2
+    layer, gen = _seeded_layer(model)
+    final_norm = model.model.norm.float()
+    with torch.no_grad():
+        final_norm.weight.copy_(torch.randn(final_norm.weight.shape, generator=gen))
+    tokens, h = 16, config.hidden_size
+    positions = torch.arange(tokens)
+    hidden = torch.randn(tokens, h, generator=gen)
+    residual = None if first_layer else torch.randn(tokens, h, generator=gen)
+    with set_current_vllm_config(vllm_config), torch.no_grad():
+        h_ref, r_ref = patch_module._orig_layer_forward(
+            layer, positions, hidden, residual
+        )
+        want_normed, _ = final_norm(h_ref, r_ref)
+
+    group = _sp_test_group(monkeypatch, world)
+    gathered_widths: list[int] = []
+    orig_ag = dense_sequence_parallel.tensor_model_parallel_all_gather
+
+    def recording_ag(x: torch.Tensor, dim: int) -> torch.Tensor:
+        gathered_widths.append(x.shape[-1])
+        return orig_ag(x, dim)
+
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", recording_ag
+    )
+    _shard_row_parallel(layer, world)
+    shards = _rank_shards(tokens, num_chunks, world)
+
+    def run(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+        rank_layer = _sp_rank_view(layer, rank, True, None, final_norm=final_norm)
+        rows = shards[rank]
+        h_in = hidden if first_layer else hidden[rows]
+        r_in = None if first_layer else residual[rows]
+        with set_current_vllm_config(vllm_config), torch.no_grad():
+            return patch_module._sequence_parallel_forward(
+                rank_layer, positions, h_in, r_in, num_chunks
+            )
+
+    results = _run_ranks(group, world, run)
+    got_h = [results[r][0] for r in range(world)]
+    got_r = [results[r][1] for r in range(world)]
+    assert all(torch.equal(g, got_h[0]) for g in got_h)
+    assert all(torch.equal(g, got_r[0]) for g in got_r)
+    if num_chunks > 1:
+        torch.testing.assert_close(got_h[0], want_normed, rtol=1e-5, atol=1e-5)
+        # Every all-gather is H-wide (never 2*H for `[h, r]`).
+        assert gathered_widths and all(w == h for w in gathered_widths)
+    else:
+        torch.testing.assert_close(got_h[0], h_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(got_r[0], r_ref, rtol=1e-5, atol=1e-5)
+        # 1-chunk SP retains the 2*H `[h, r]` final all-gather.
+        assert 2 * h in gathered_widths
+
+
+def test_sequence_parallel_model_forward_final_norm_preserves_signature(
+    tiny_text_model, monkeypatch
+):
+    """`_patched_model_forward` bypasses `self.norm` on 4-chunk SP buckets
+    where the last layer already ran it, while keeping identical
+    `shape_variants` input signatures (including `embed_input_ids` and SymInt
+    placeholder order) across non-SP, 1-chunk SP, and 4-chunk SP traces."""
+    model, config, vllm_config = tiny_text_model
+    world = 2
+    backbone = model.model.float()
+    first, _ = _seeded_layer(model, 0, seed=0)
+    second, _ = _seeded_layer(model, 1, seed=1)
+    with torch.no_grad():
+        backbone.norm.weight.copy_(
+            torch.randn(
+                backbone.norm.weight.shape, generator=torch.Generator().manual_seed(2)
+            )
+        )
+    model_sp = patch_module._ModelSequenceParallel()
+    model_sp.norm_linear = False
+    for layer in (first, second):
+        _shard_row_parallel(layer, world)
+        layer._tpu_sp = model_sp
+        layer._tpu_sp_last = layer is second
+        layer._tpu_sp_rope_rows = False
+    first.__dict__["_tpu_sp_next"] = second
+    second.__dict__["_tpu_final_norm"] = backbone.norm
+    first.register_buffer(
+        "_tpu_sp_tp_rank", torch.tensor([0], dtype=torch.int32), persistent=False
+    )
+    monkeypatch.setattr(mistral.MistralDecoderLayer, "forward", patch_module._forward)
+    monkeypatch.setattr(patch_module, "ordered_after", lambda x, dep: x)
+    monkeypatch.setattr(
+        parallel_state._TP, "all_reduce", lambda x: x * world, raising=False
+    )
+    monkeypatch.setattr(
+        patch_module,
+        "tensor_model_parallel_reduce_scatter",
+        lambda x, dim: x.narrow(0, 0, x.shape[0] // world) * world,
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim: torch.cat([x] * world),
+    )
+    _bf16_stand_ins(monkeypatch)
+    lifted = {}
+
+    def capture(label):
+        def backend(gm, example_inputs):
+            lifted[label] = shape_variants.graph_signature(gm)
+            return gm.forward
+
+        return backend
+
+    tokens = 16
+    for label, sp, num_chunks in (
+        ("non_sp", False, 1),
+        ("sp_1chunk", True, 1),
+        ("sp_4chunk", True, 4),
+    ):
+        monkeypatch.setattr(
+            dense_sequence_parallel, "use_sequence_parallel", lambda n, tp, sp=sp: sp
+        )
+        monkeypatch.setattr(
+            patch_module,
+            "_sequence_parallel_chunks",
+            lambda layer, n, c=num_chunks: c,
+        )
+        torch._dynamo.reset()
+        input_ids = torch.arange(tokens, dtype=torch.int64) % config.vocab_size
+        positions = torch.arange(tokens)
+        for t in (input_ids, positions):
+            torch._dynamo.mark_dynamic(t, 0)
+        compiled = torch.compile(
+            lambda ids, p: patch_module._patched_model_forward(backbone, ids, p),
+            backend=capture(label),
+            fullgraph=True,
+        )
+        with set_current_vllm_config(vllm_config), torch.no_grad():
+            compiled(input_ids, positions)
+    assert lifted["sp_1chunk"] == lifted["non_sp"]
+    assert lifted["sp_4chunk"] == lifted["non_sp"]

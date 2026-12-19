@@ -357,3 +357,68 @@ def test_pair_prequant_scale_gather_dispatch(monkeypatch):
         sar.pair_prequant_scale_gather_matmul(
             x_p, torch.ones(2048, 1, dtype=torch.float32), w, ws
         )
+
+
+def test_sp_collectives_arm_aligns_rank_buffer_and_dispatches(monkeypatch):
+    from vllm_torchtpu.distributed import ep_mesh
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel as dsp
+
+    class _Layer(torch.nn.Module):
+        def __init__(self, tp_rank: int):
+            super().__init__()
+            self._tpu_sp = SimpleNamespace(enabled=True)
+            self.register_buffer(
+                "_tpu_sp_tp_rank",
+                torch.tensor([tp_rank], dtype=torch.int32),
+                persistent=False,
+            )
+
+    layer = _Layer(tp_rank=2)
+    monkeypatch.setattr(sar, "_SP_RANK_OWNERS", [])
+    monkeypatch.setattr(sar, "_ARMED", None)
+    monkeypatch.setattr(sar, "_REFUSED", None)
+    monkeypatch.setattr(sar.envs, "TPU_SMALL_ALL_REDUCE_MAX_BYTES", 64 * HIDDEN * 2)
+    _set_world(monkeypatch, ep_ranks=None)
+    monkeypatch.setattr(sar, "_gather", lambda obj: [obj] * 8)
+    mesh = SimpleNamespace(shape={ep_mesh.EP_AXIS_NAME: 8})
+    monkeypatch.setattr(ep_mesh, "build_group_mesh", lambda g, axis: (mesh, 4))
+    monkeypatch.setattr(sar, "_build_op", lambda m, axis, max_bytes: _Op())
+    monkeypatch.setattr(sar, "_selftest", lambda armed, idx, dev, hs: [])
+    monkeypatch.setattr(sar, "_sp_collectives_selftest", lambda armed, idx, dev: [])
+
+    ag_calls, rs_calls = [], []
+
+    def fake_build_sp(m, axis, *, gather):
+        def op(x):
+            assert x.is_contiguous()
+            if gather:
+                ag_calls.append(tuple(x.shape))
+                return torch.cat([x] * 8, dim=0)
+            rs_calls.append(tuple(x.shape))
+            return x.narrow(0, 0, x.shape[0] // 8)
+
+        return op
+
+    monkeypatch.setattr(sar, "_build_sp_collective_op", fake_build_sp)
+    sar.request_sp_collectives(layer)
+    assert layer._tpu_sp_tp_rank.tolist() == [2]
+    assert sar.prebuild_small_all_reduce(torch.device("cpu"), (HIDDEN,)) is True
+    assert layer._tpu_sp_tp_rank.tolist() == [4]
+    assert sar.sp_collectives_armed() is True
+    assert sar.sp_collectives_supported(RANKS) is True
+    assert sar.sp_collectives_supported(tuple(range(8, 16))) is False
+
+    monkeypatch.setattr(
+        "vllm.distributed.get_tp_group",
+        lambda: SimpleNamespace(ranks=list(RANKS)),
+    )
+    x_shard = torch.ones(16, 64, dtype=torch.bfloat16)
+    gathered = dsp.all_gather_tokens(x_shard, 128)
+    assert gathered.shape == (128, 64)
+    scattered = dsp.reduce_scatter_tokens(gathered)
+    assert scattered.shape == (16, 64)
+    non_contig = gathered.t().contiguous().t()
+    assert not non_contig.is_contiguous()
+    assert dsp.reduce_scatter_tokens(non_contig).shape == (16, 64)
+    assert ag_calls == [(16, 64)]
+    assert rs_calls == [(128, 64), (128, 64)]

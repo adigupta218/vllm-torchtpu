@@ -37,10 +37,15 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives import small_all_reduce as sar
+from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
+
 FP8 = jnp.float8_e4m3fn
 # `fp8_linear_op._PAIR_EXPONENT_OFFSET`, which packed the pairs.
 PAIR_OFFSET = 1 << 7
 _LANES = 128
+_SUBLANES = 8
+_MESH = pl.DeviceIdType.MESH
 # Rows unpacked per step of the unpack loop: one FP8 sublane tile.
 _UNPACK_ROWS = 32
 # Chips the block plans below were timed and checked bit for bit on.
@@ -50,8 +55,8 @@ _VMEM_HEADROOM_BYTES = 1024 * 1024
 # Blocks, preferred first: rows for a resident weight; rows and columns for a
 # resident x_q. On tpu7x, [2048, 12288] x [12288, 7168] ran 189.6 us at
 # 512 x 512, 181.4 us at 1024 x 512 and 193.5 us at 1024 x 256 (XLA: 228.2 us).
-_RESIDENT_W_ROWS = (512, 256)
-_RESIDENT_X_ROWS = (1024, 512)
+_RESIDENT_W_ROWS = (768, 640, 512, 256)
+_RESIDENT_X_ROWS = (1024, 768, 640, 512, 256)
 _RESIDENT_X_COLS = (512, 1024)
 
 
@@ -64,9 +69,10 @@ class Plan(NamedTuple):
 def _vmem_bytes(m: int, k: int, plan: Plan) -> int:
     """VMEM of the pipelined blocks and the unpacked rows."""
     tm, tn = plan.rows, plan.cols
+    xp_buffers = 1 if plan.resident_x else 2
     w_buffers = 2 if plan.resident_x else 1
     return (
-        2 * tm * k  # x_p blocks: k // 2 bf16 pairs per row
+        xp_buffers * tm * k  # x_p blocks: k // 2 bf16 pairs per row
         + w_buffers * k * tn
         + 2 * tm * tn * 2  # output blocks
         + 2 * 8 * tm * 4  # x_scale blocks, one sublane tile each
@@ -101,6 +107,14 @@ def plan_for(m: int, k: int, n: int, vmem_bytes: int) -> Plan | None:
     return None
 
 
+def supports_chip() -> bool:
+    """Whether the current TPU chip supports the pair-prequant Pallas kernel."""
+    try:
+        return pltpu.get_tpu_info().chip_version in _CHIPS
+    except Exception:  # noqa: BLE001 - non-TPU host
+        return False
+
+
 def supports(m: int, k: int, n: int) -> bool:
     """Whether ``pair_prequantized_matmul`` takes ``[m, k] x [k, n]`` on this
     TPU (shapes only, so callable while tracing a torch graph)."""
@@ -109,6 +123,81 @@ def supports(m: int, k: int, n: int) -> bool:
         info.chip_version in _CHIPS
         and plan_for(m, k, n, info.vmem_capacity_bytes) is not None
     )
+
+
+def _use_direct_xs(m: int, plan: Plan, n: int) -> bool:
+    """Whether ``_collective_kernel`` transposes ``xs_all_ref`` on the fly per
+    grid step instead of pre-transposing all shards once into ``xs_col_ref``
+    ``[m, _LANES]``.
+
+    Only used when each row block is visited once (``not plan.resident_x``,
+    i.e. ``nj == 1``) and ``shard_m`` is a lane-aligned divisor of
+    ``plan.rows``. When ``plan.resident_x`` is True (``nj > 1``, e.g.
+    ``m=2048, n_out=7168`` with ``nj=14, ni=2``), pre-transposing once in
+    ``_finish_scale_gather`` into a 1 MiB VMEM ``xs_col_ref`` avoids repeating
+    ``nj * ni`` multi-shard transposes and concatenates.
+    """
+    shard_m = m // n
+    return (
+        not plan.resident_x
+        and shard_m % _LANES == 0
+        and plan.rows % shard_m == 0
+    )
+
+
+def _collective_vmem_bytes(m: int, k: int, plan: Plan, n: int) -> int:
+    """VMEM of the collective scale-gather kernel (single-buffered xp on
+    resident_x, single-buffered xs_shard, VMEM-resident xs_all
+    [n, 1, shard_m_pad], and optional xs_col [m, _LANES] when not direct_xs)."""
+    tm, tn = plan.rows, plan.cols
+    shard_m = m // n
+    shard_m_pad = -(-shard_m // _LANES) * _LANES
+    direct_xs = _use_direct_xs(m, plan, n)
+    xp_buffers = 1 if plan.resident_x else 2
+    w_buffers = 2 if plan.resident_x else 1
+    xs_vmem = (
+        _SUBLANES * shard_m_pad * 4
+        + n * _SUBLANES * shard_m_pad * 4
+        + (0 if direct_xs else m * _LANES * 4)
+    )
+    return (
+        xp_buffers * tm * k
+        + w_buffers * k * tn
+        + 2 * tm * tn * 2
+        + xs_vmem
+        + 2 * tn * 4
+        + (m if plan.resident_x else tm) * k
+    )
+
+
+def collective_plan_for(
+    m: int, k: int, n_out: int, n: int, vmem_bytes: int
+) -> Plan | None:
+    """The block plan for ``[m, k] x [k, n_out]`` with fused n-rank scale
+    gather, or None when none fits."""
+    if n < 1 or m % n != 0:
+        return None
+    shard_m = m // n
+    if shard_m % _SUBLANES != 0:
+        return None
+    if k % (2 * _LANES) or n_out % _LANES:
+        return None
+    plans = [Plan(tm, n_out, False) for tm in _RESIDENT_W_ROWS]
+    plans += [
+        Plan(tm, tn, True)
+        for tm in _RESIDENT_X_ROWS
+        for tn in _RESIDENT_X_COLS
+        if tn < n_out
+    ]
+    for plan in plans:
+        if (
+            m % plan.rows == 0
+            and n_out % plan.cols == 0
+            and _collective_vmem_bytes(m, k, plan, n)
+            <= vmem_bytes - _VMEM_HEADROOM_BYTES
+        ):
+            return plan
+    return None
 
 
 def _unpack_rows(xp_ref, xq_ref, src_row: int, dst_row, kh: int):
@@ -164,8 +253,13 @@ def pair_prequantized_matmul(
     nj, ni = n // tn, m // tm
     if plan.resident_x:
         # After the first column block the pairs are not read again: hold the
-        # last block index so no further copies are issued.
-        xp_spec = pl.BlockSpec((tm, kh), lambda j, i: (jnp.where(j == 0, i, ni - 1), 0))
+        # last block index so no further copies are issued, and single-buffer
+        # x_p to keep 12 MiB of VMEM headroom on m=2048, n=7168.
+        xp_spec = pl.BlockSpec(
+            (tm, kh),
+            lambda j, i: (jnp.where(j == 0, i, ni - 1), 0),
+            pipeline_mode=pl.Buffered(1),
+        )
         w_spec = pl.BlockSpec((k, tn), lambda j, i: (0, j))
     else:
         xp_spec = pl.BlockSpec((tm, kh), lambda j, i: (i, 0))
@@ -188,6 +282,7 @@ def pair_prequantized_matmul(
             # The resident x_q is filled in the first column block.
             dimension_semantics=("arbitrary", "arbitrary"),
             vmem_limit_bytes=vmem_bytes,
+            disable_bounds_checks=True,
         ),
         name=f"fp8_pair_prequant_matmul_m{m}_n{n}_k{k}",
         # Without it XLA's scheduler prices the call at zero and stops hiding
@@ -198,3 +293,281 @@ def pair_prequantized_matmul(
             bytes_accessed=m * k + k * n + 2 * m * n + 4 * (m + n),
         ),
     )(x_p, w_q, x_scale.reshape(1, m), w_scale.astype(jnp.float32))
+
+
+def _collective_kernel(
+    rank_ref,
+    xp_ref,
+    w_ref,
+    xs_ref,
+    ws_ref,
+    o_ref,
+    xq_ref,
+    xs_all_ref,
+    send_sem,
+    recv_sem,
+    *opt_scratch,
+    resident_x: bool,
+    nj: int,
+    ni: int,
+    n: int,
+    shard_m: int,
+    direct_xs: bool,
+    tp_ranks: tuple[int, ...],
+    chips: tuple[int | tuple[int, ...], ...] | None,
+):
+    j, i = pl.program_id(0), pl.program_id(1)
+    tm, tn = o_ref.shape
+    kh = xp_ref.shape[1]
+    row0 = pl.multiple_of(i * tm, tm) if resident_x else 0
+    is_first = (j == 0) & (i == 0)
+    is_last = (j == nj - 1) & (i == ni - 1)
+    barrier = pltpu.get_barrier_semaphore() if n > 1 else None
+    me = rank_ref[0]
+    my_tp = sar._pick(me, tp_ranks)
+    scatter_table = (
+        sar.scatter_owners(chips) if chips is not None and len(chips) == n else None
+    )
+
+    def _peer(step: int):
+        if scatter_table is not None:
+            return sar._pick(me, [row[step - 1] for row in scatter_table])
+        return jax.lax.rem(me + step, n)
+
+    def unpack():
+        for r in range(0, tm, _UNPACK_ROWS):
+            _unpack_rows(xp_ref, xq_ref, r, row0 + r, kh)
+
+    # Signal barrier and stage own scale shard before unpack() so the barrier
+    # round-trip hides behind _unpack_rows.
+    @pl.when(is_first)
+    def _barrier_signal():
+        if n > 1:
+            for d in range(n):
+                pl.semaphore_signal(
+                    barrier, inc=1, device_id=(d,), device_id_type=_MESH
+                )
+        xs_all_ref[my_tp] = xs_ref[...]
+
+    if resident_x:
+        pl.when(j == 0)(unpack)
+    else:
+        unpack()
+
+    # Wait barrier and launch 1-round VMEM remote DMAs of this rank's scale
+    # shard (farthest hops first) before jnp.dot so DMAs hide behind the first
+    # GEMM tile.
+    @pl.when(is_first)
+    def _launch_scale_gather():
+        if n > 1:
+            pl.semaphore_wait(barrier, n)
+            my_slot = xs_all_ref.at[my_tp]
+            for step in range(1, n):
+                t = _peer(step)
+                pltpu.make_async_remote_copy(
+                    my_slot,
+                    my_slot,
+                    send_sem.at[step],
+                    recv_sem.at[me],
+                    device_id=(t,),
+                    device_id_type=_MESH,
+                ).start()
+
+    acc = jnp.dot(
+        xq_ref[pl.ds(row0, tm), :], w_ref[...], preferred_element_type=jnp.float32
+    )
+
+    # Wait peer receives before scaling acc. When not direct_xs (resident_x with
+    # multiple column blocks, or shard_m not a lane-aligned divisor of tm),
+    # transpose the gathered shards once into xs_col_ref [m, 128].
+    @pl.when(is_first)
+    def _finish_scale_gather():
+        if n > 1:
+            for s in range(n):
+                s_tp = tp_ranks[s]
+
+                @pl.when(s != me)
+                def _wait_peer():
+                    dst = xs_all_ref.at[s_tp]
+                    pltpu.make_async_copy(dst, dst, recv_sem.at[s]).wait_recv()
+
+        if not direct_xs:
+            (xs_col_ref,) = opt_scratch
+            shard_m_pad = xs_all_ref.shape[2]
+            for r in range(n):
+                v = jnp.transpose(
+                    jnp.broadcast_to(xs_all_ref[r], (_LANES, shard_m_pad))
+                )
+                xs_col_ref[r * shard_m : (r + 1) * shard_m, :] = (
+                    v if shard_m == shard_m_pad else v[:shard_m, :]
+                )
+
+    if direct_xs:
+        reps = tm // shard_m
+        if reps == 1:
+            xs = jnp.transpose(jnp.broadcast_to(xs_all_ref[i], (_LANES, shard_m)))
+        else:
+            xs = jnp.concatenate(
+                [
+                    jnp.transpose(
+                        jnp.broadcast_to(xs_all_ref[i * reps + s], (_LANES, shard_m))
+                    )
+                    for s in range(reps)
+                ],
+                axis=0,
+            )
+    else:
+        (xs_col_ref,) = opt_scratch
+        xs_row0 = row0 if resident_x else pl.multiple_of(i * tm, tm)
+        xs = xs_col_ref[pl.ds(xs_row0, tm), :]
+    acc = acc * jnp.tile(xs, (1, tn // _LANES))
+    acc = acc * ws_ref[...].reshape(1, tn)
+    o_ref[...] = acc.astype(o_ref.dtype)
+
+    @pl.when(is_last)
+    def _wait_sends():
+        if n > 1:
+            my_slot = xs_all_ref.at[my_tp]
+            for step in range(1, n):
+                t = _peer(step)
+                pltpu.make_async_remote_copy(
+                    my_slot,
+                    my_slot,
+                    send_sem.at[step],
+                    recv_sem.at[me],
+                    device_id=(t,),
+                    device_id_type=_MESH,
+                ).wait_send()
+
+
+def pair_prequantized_matmul_gather_scales(
+    x_p: jax.Array,
+    x_scale_shard: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    rank: jax.Array,
+    *,
+    axis_name: str,
+    n: int,
+    tp_ranks: tuple[int, ...],
+    chips: tuple[int | tuple[int, ...], ...] | None = None,
+) -> jax.Array:
+    """Per-rank body (inside shard_map over an n-rank 1-D TP mesh): computes
+    ``pair_prequantized_matmul(x_p, all_gather_tp(x_scale_shard), w_q, w_scale)``
+    with the f32 row-scale all-gather fused inside the Pallas kernel via 1-round
+    VMEM remote DMAs overlapped with ``_unpack_rows`` and the first ``jnp.dot``.
+
+    Single-buffers ``xp_spec`` when ``plan.resident_x`` is True (``x_p`` is only
+    read on ``j == 0``), keeping ~11.9 MiB of VMEM headroom on ``m=2048, n=7168``
+    while keeping ``w_spec`` and ``out_spec`` double-buffered.
+
+    Falls back to ``lax.all_gather`` + XLA packed matmul on shapes without a
+    collective block plan (e.g., ``m=4096, n=7168``).
+    """
+    m, kh = x_p.shape
+    k, n_out = w_q.shape
+    info = pltpu.get_tpu_info()
+    vmem_bytes = info.vmem_capacity_bytes
+    plan = (
+        collective_plan_for(m, k, n_out, n, vmem_bytes)
+        if info.chip_version in _CHIPS
+        and k == 2 * kh
+        and w_q.dtype == FP8
+        and x_p.dtype == jnp.bfloat16
+        and x_scale_shard.shape == (m // n, 1)
+        else None
+    )
+    if plan is None:
+        by_mesh = jax.lax.all_gather(x_scale_shard, axis_name, axis=0)
+        inv = tuple(tp_ranks.index(r) for r in range(n))
+        x_scale = jnp.take(by_mesh, jnp.asarray(inv, jnp.int32), axis=0).reshape(m, 1)
+        u = jax.lax.bitcast_convert_type(x_p, jnp.uint16) - PAIR_OFFSET
+        lo = (u & 0xFF).astype(jnp.uint8)
+        hi = (u >> 8).astype(jnp.uint8)
+        x_q = jax.lax.bitcast_convert_type(jnp.concatenate([lo, hi], axis=1), FP8)
+        return xla_prequantized_matmul(
+            x_q, x_scale, w_q, w_scale, out_dtype=jnp.bfloat16
+        )
+
+    tm, tn = plan.rows, plan.cols
+    nj, ni = n_out // tn, m // tm
+    shard_m = m // n
+    shard_m_pad = -(-shard_m // _LANES) * _LANES
+    direct_xs = _use_direct_xs(m, plan, n)
+    xs_in = x_scale_shard.astype(jnp.float32).reshape(1, shard_m)
+    if shard_m_pad != shard_m:
+        xs_in = jnp.pad(xs_in, ((0, 0), (0, shard_m_pad - shard_m)))
+
+    if plan.resident_x:
+        # After the first column block the pairs are not read again: single-
+        # buffer xp_spec to drop VMEM by 12 MiB on m=2048, n=7168 while keeping
+        # w_spec and out_spec double-buffered.
+        xp_spec = pl.BlockSpec(
+            (tm, kh),
+            lambda j, i, _: (jnp.where(j == 0, i, ni - 1), 0),
+            pipeline_mode=pl.Buffered(1),
+        )
+        w_spec = pl.BlockSpec((k, tn), lambda j, i, _: (0, j))
+    else:
+        xp_spec = pl.BlockSpec((tm, kh), lambda j, i, _: (i, 0))
+        w_spec = pl.BlockSpec(
+            (k, tn), lambda j, i, _: (0, j), pipeline_mode=pl.Buffered(1)
+        )
+    xs_spec = pl.BlockSpec(
+        (1, shard_m_pad), lambda j, i, _: (0, 0), pipeline_mode=pl.Buffered(1)
+    )
+    ws_spec = pl.BlockSpec((tn,), lambda j, i, _: (j,))
+    out_spec = pl.BlockSpec((tm, tn), lambda j, i, _: (i, j))
+
+    scratch_shapes = [
+        pltpu.VMEM((m if plan.resident_x else tm, k), FP8),
+        pltpu.VMEM((n, 1, shard_m_pad), jnp.float32),
+        pltpu.SemaphoreType.DMA((n,)),
+        pltpu.SemaphoreType.DMA((n,)),
+    ]
+    if not direct_xs:
+        scratch_shapes.append(pltpu.VMEM((m, _LANES), jnp.float32))
+
+    collective = {"collective_id": sar.COLLECTIVE_ID} if n > 1 else {}
+    return pl.pallas_call(
+        functools.partial(
+            _collective_kernel,
+            resident_x=plan.resident_x,
+            nj=nj,
+            ni=ni,
+            n=n,
+            shard_m=shard_m,
+            direct_xs=direct_xs,
+            tp_ranks=tp_ranks,
+            chips=chips,
+        ),
+        out_shape=jax.ShapeDtypeStruct((m, n_out), jnp.bfloat16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(nj, ni),
+            in_specs=[xp_spec, w_spec, xs_spec, ws_spec],
+            out_specs=out_spec,
+            scratch_shapes=scratch_shapes,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary", "arbitrary"),
+            vmem_limit_bytes=vmem_bytes,
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+            **collective,
+        ),
+        name=f"fp8_pair_prequant_scale_gather_m{m}_n{n_out}_k{k}_tp{n}",
+        # Without it XLA's scheduler prices the call at zero and stops hiding
+        # collectives behind it.
+        cost_estimate=pl.CostEstimate(
+            flops=2 * m * n_out * k,
+            transcendentals=0,
+            bytes_accessed=m * k + k * n_out + 2 * m * n_out + 4 * (m + n_out),
+        ),
+    )(
+        rank.reshape((1,)).astype(jnp.int32),
+        x_p,
+        w_q,
+        xs_in,
+        w_scale.astype(jnp.float32),
+    )

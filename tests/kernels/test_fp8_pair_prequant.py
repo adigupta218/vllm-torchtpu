@@ -58,6 +58,12 @@ _VMEM_BYTES = 64 * 1024 * 1024
         # Mistral 3 sequence-parallel chunks at TP8: qkv_proj, gate_up_proj.
         (2048, 12288, 1792, fp8_pair_prequant.Plan(512, 1792, False)),
         (2048, 12288, 7168, fp8_pair_prequant.Plan(1024, 512, True)),
+        (1536, 12288, 1792, fp8_pair_prequant.Plan(768, 1792, False)),
+        (1536, 12288, 7168, fp8_pair_prequant.Plan(768, 512, True)),
+        (1280, 12288, 1792, fp8_pair_prequant.Plan(640, 1792, False)),
+        (1280, 12288, 7168, fp8_pair_prequant.Plan(640, 512, True)),
+        (1024, 12288, 1792, fp8_pair_prequant.Plan(512, 1792, False)),
+        (1024, 12288, 7168, fp8_pair_prequant.Plan(1024, 512, True)),
         (2048, 5376, 5376, fp8_pair_prequant.Plan(512, 5376, False)),
         (512, 1024, 256, fp8_pair_prequant.Plan(512, 256, False)),
         # Not aligned to the lanes or to a row block, or too large for VMEM.
@@ -71,12 +77,49 @@ def test_plan_for(m, k, n, plan):
     assert fp8_pair_prequant.plan_for(m, k, n, _VMEM_BYTES) == plan
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "m,k,n,tp,plan,want_direct_xs",
+    [
+        # Mistral 3 sequence-parallel chunks at TP8 (bucket-8192/6144/5120/4096).
+        (2048, 12288, 1792, 8, fp8_pair_prequant.Plan(512, 1792, False), True),
+        (2048, 12288, 7168, 8, fp8_pair_prequant.Plan(1024, 512, True), False),
+        (1536, 12288, 1792, 8, fp8_pair_prequant.Plan(768, 1792, False), False),
+        (1536, 12288, 7168, 8, fp8_pair_prequant.Plan(768, 512, True), False),
+        (1280, 12288, 1792, 8, fp8_pair_prequant.Plan(640, 1792, False), False),
+        (1280, 12288, 7168, 8, fp8_pair_prequant.Plan(640, 512, True), False),
+        (1024, 12288, 1792, 8, fp8_pair_prequant.Plan(512, 1792, False), True),
+        (1024, 12288, 7168, 8, fp8_pair_prequant.Plan(1024, 512, True), False),
+        (4096, 12288, 1792, 8, fp8_pair_prequant.Plan(512, 1792, False), True),
+        (4096, 12288, 7168, 8, None, None),
+        # Self-test shapes at TP8 (direct_xs=False and direct_xs=True).
+        (512, 1024, 256, 8, fp8_pair_prequant.Plan(512, 256, False), False),
+        (1024, 1024, 256, 8, fp8_pair_prequant.Plan(512, 256, False), True),
+    ],
+)
+def test_collective_plan_for(m, k, n, tp, plan, want_direct_xs):
+    assert fp8_pair_prequant.collective_plan_for(m, k, n, tp, _VMEM_BYTES) == plan
+    if plan is not None:
+        assert fp8_pair_prequant._use_direct_xs(m, plan, tp) is want_direct_xs
+    if plan is not None and plan.resident_x:
+        # Single-buffered xp_spec (even with pre-transposed xs_col_ref) leaves
+        # >= 11 MiB of VMEM headroom on m=2048, n=7168.
+        assert (
+            fp8_pair_prequant._collective_vmem_bytes(m, k, plan, tp)
+            <= _VMEM_BYTES - 11 * 1024 * 1024
+        )
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "m,k,n",
     [
         (2048, 12288, 1792),
         (2048, 12288, 7168),
+        (1536, 12288, 1792),
+        (1536, 12288, 7168),
+        (1280, 12288, 1792),
+        (1280, 12288, 7168),
         # Another sequence-parallel model's gate_up_proj (Gemma 4 31B at TP8).
         (2048, 5376, 5376),
         (512, 1024, 256),

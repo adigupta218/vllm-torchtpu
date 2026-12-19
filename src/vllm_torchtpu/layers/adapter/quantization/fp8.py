@@ -1898,6 +1898,19 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 f"per-channel weight_scale, got shape "
                 f"{tuple(tpu_layer.weight_scale.shape)}"
             )
+        if (
+            x_q.dtype == torch.bfloat16
+            and x_scale.ndim == 2
+            and x_scale.dtype == torch.float32
+            and x_scale.shape[1] == 1
+            and x_scale.shape[0] != x_q.shape[0]
+        ):
+            from vllm_torchtpu.distributed import small_all_reduce
+
+            if small_all_reduce.pair_prequant_scale_gather_armed():
+                return small_all_reduce.pair_prequant_scale_gather_matmul(
+                    x_q, x_scale, tpu_layer.weight, tpu_layer.weight_scale
+                )
         return fp8_linear_op.prequantized_fp8_matmul(
             x_q, x_scale, tpu_layer.weight, tpu_layer.weight_scale
         )

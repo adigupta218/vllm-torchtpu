@@ -51,6 +51,7 @@ from the plain temperature-scaled softmax or greedily
 """
 
 import faulthandler
+import weakref
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -67,6 +68,8 @@ NORM_LINEAR_OP_NAME = "pallas::small_all_reduce_norm_linear"
 LM_HEAD_OP_NAME = "pallas::lm_head_all_gather"
 LM_HEAD_SAMPLE_OP_NAME = "pallas::lm_head_sample"
 PAIR_PREQUANT_OP_NAME = "pallas::fp8_pair_prequant_scale_gather"
+SP_ND_ALL_GATHER_OP_NAME = "pallas::sp_nd_all_gather"
+SP_ND_REDUCE_SCATTER_OP_NAME = "pallas::sp_nd_reduce_scatter"
 # A wrong rank or mesh hangs the self-test in the barrier: dump every stack and
 # exit instead.
 SELFTEST_TIMEOUT_S = 300
@@ -95,11 +98,16 @@ class _Armed(NamedTuple):
     # w_scale [n_out], rank int32 [1]) -> bf16 [m, n_out], for SP
     # pair-prequantized FP8 matmul with fused row-scale all-gather.
     pair_prequant: Any = None
+    # (x_shard [m // n, cols]) -> [m, cols], ascending-mesh SP all-gather.
+    sp_all_gather: Any = None
+    # (x [m, cols]) -> [m // n, cols], ascending-mesh SP reduce-scatter.
+    sp_reduce_scatter: Any = None
 
 
 _ARMED: _Armed | None = None
 _REFUSED: str | None = None
 _NORM_LINEAR_EPS: set[float] = set()
+_SP_RANK_OWNERS: list[weakref.ref[Any]] = []
 
 
 def _unsupported_world_reason() -> str | None:
@@ -676,6 +684,130 @@ def pair_prequant_scale_gather_matmul(
     )
 
 
+def _align_sp_rank_buffer(owner: Any, rank_tensor: torch.Tensor) -> None:
+    if not getattr(getattr(owner, "_tpu_sp", None), "enabled", True):
+        return
+    buf = getattr(owner, "_tpu_sp_tp_rank", None)
+    if not isinstance(buf, torch.Tensor) or buf.device.type == "meta":
+        return
+    with torch.no_grad():
+        buf.copy_(rank_tensor.to(device=buf.device, dtype=buf.dtype))
+
+
+def _live_sp_rank_owners() -> list[Any]:
+    live: list[Any] = []
+    kept: list[weakref.ref[Any]] = []
+    for ref in _SP_RANK_OWNERS:
+        owner = ref()
+        if owner is None:
+            continue
+        kept.append(ref)
+        if getattr(getattr(owner, "_tpu_sp", None), "enabled", True):
+            live.append(owner)
+    _SP_RANK_OWNERS[:] = kept
+    return live
+
+
+def request_sp_collectives(owner: Any) -> None:
+    """Asks `prebuild_small_all_reduce` to build ascending-device-id
+    `jax.shard_map` SP all-gather and reduce-scatter ops on the small-all-reduce
+    mesh, and align `owner._tpu_sp_tp_rank` to this process's mesh index once
+    armed. Call while layer 0 is built, outside Dynamo."""
+    _SP_RANK_OWNERS.append(weakref.ref(owner))
+    armed = _ARMED
+    if armed is not None and armed.sp_all_gather is not None:
+        _align_sp_rank_buffer(owner, armed.rank)
+
+
+def _build_sp_collective_op(mesh: Any, axis_name: str, *, gather: bool) -> Any:
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    n = int(mesh.shape[axis_name])
+    spec: Any = P(axis_name, None)
+
+    def local(part: jax.Array) -> jax.Array:
+        if gather:
+            return jax.lax.all_gather(part, axis_name, axis=0, tiled=True)
+        return jax.lax.psum_scatter(
+            part, axis_name, scatter_dimension=0, tiled=True
+        )
+
+    sharded = jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=spec,
+        out_specs=spec,
+        check_vma=False,
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(x: jax.Array) -> jax.Array:
+        return sharded(x)
+
+    op_name = SP_ND_ALL_GATHER_OP_NAME if gather else SP_ND_REDUCE_SCATTER_OP_NAME
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        op_name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec,),
+        output_partition_specs=(spec,),
+    )
+
+    def fake(x: torch.Tensor) -> torch.Tensor:
+        rows = x.shape[0] * n if gather else x.shape[0] // n
+        return x.new_empty((rows, x.shape[1]))
+
+    op.register_fake(fake)
+    return op
+
+
+@torch.compiler.assume_constant_result
+def sp_collectives_armed() -> bool:
+    """Whether ascending-mesh SP all-gather / reduce-scatter ops are armed."""
+    armed = _ARMED
+    return (
+        armed is not None
+        and armed.sp_all_gather is not None
+        and armed.sp_reduce_scatter is not None
+    )
+
+
+@torch.compiler.assume_constant_result
+def sp_collectives_supported(ranks: tuple[int, ...]) -> bool:
+    """Whether ascending-mesh SP all-gather / reduce-scatter ops are armed for
+    `ranks`. Evaluated eagerly under Dynamo."""
+    armed = _ARMED
+    return (
+        armed is not None
+        and armed.sp_all_gather is not None
+        and armed.sp_reduce_scatter is not None
+        and ranks == armed.ranks
+    )
+
+
+def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
+    """All-gathers 2-D token shard `x` along dim 0 over the armed ascending
+    device-id mesh."""
+    armed = _ARMED
+    assert armed is not None and armed.sp_all_gather is not None
+    if not x.is_contiguous():
+        x = x.contiguous()
+    return armed.sp_all_gather(x)
+
+
+def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
+    """Reduce-scatters 2-D tensor `x` along dim 0 over the armed ascending
+    device-id mesh."""
+    armed = _ARMED
+    assert armed is not None and armed.sp_reduce_scatter is not None
+    if not x.is_contiguous():
+        x = x.contiguous()
+    return armed.sp_reduce_scatter(x)
+
+
 @torch.compiler.assume_constant_result
 def lm_head_supported(ranks: tuple[int, ...], v: int, k: int) -> bool:
     """Whether `lm_head_logits` takes a bf16 LM head shard [v, k] over `ranks`
@@ -1137,6 +1269,100 @@ def _pair_prequant_selftest(
     return failures
 
 
+def _sp_collectives_selftest(
+    armed: _Armed, mesh_index: int, device: torch.device
+) -> list:
+    """Run the ascending-mesh SP all-gather and reduce-scatter ops on exact
+    small integers, verifying every rank's shard lands in mesh-index order.
+    Collective: every rank makes the same calls."""
+    import numpy as np
+
+    failures = []
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        n = armed.n
+        shard_m = 16
+        m = n * shard_m
+        cols = 128
+
+        def _ag_shard(d: int, width: int) -> np.ndarray:
+            r = np.arange(shard_m)[:, None]
+            c = np.arange(width)[None, :] // 32
+            return ((d * 19 + r * 3 + c * 5) % 29 - 14).astype(np.float32)
+
+        for width, dtype in ((cols, torch.bfloat16), (1, torch.float32)):
+            mine = torch.from_numpy(_ag_shard(mesh_index, width)).to(dtype).to(device)
+            got = armed.sp_all_gather(mine).to(torch.float32).cpu().numpy()
+            want = np.concatenate([_ag_shard(d, width) for d in range(n)], axis=0)
+            if not np.array_equal(got, want):
+                failures.append(("ag", m, width, str(dtype)))
+
+        x = selftest_inputs(n, m, cols)
+        mine_rs = torch.from_numpy(x[mesh_index]).to(torch.bfloat16).to(device)
+        got_rs = armed.sp_reduce_scatter(mine_rs).to(torch.float32).cpu().numpy()
+        want_rs = x.sum(0)[mesh_index * shard_m : (mesh_index + 1) * shard_m]
+        if not np.array_equal(got_rs, want_rs):
+            failures.append(("rs", m, cols, "bfloat16"))
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    return failures
+
+
+def _arm_sp_collectives(
+    armed: _Armed,
+    mesh: Any,
+    axis_name: str,
+    mesh_index: int,
+    device: torch.device,
+) -> _Armed:
+    """`armed` with ascending-device-id `jax.shard_map` SP all-gather and
+    reduce-scatter ops if requested by a model and every rank's self-test
+    passed, else without them (and leaving `_tpu_sp_tp_rank` untouched).
+    Collective."""
+    owners = _live_sp_rank_owners()
+    requested = _gather(bool(owners))
+    if not all(requested):
+        if any(requested):
+            logger.warning(
+                "SP ascending-mesh collectives requested inconsistently across "
+                "ranks (%s); keeping vLLM's TP collectives.",
+                requested,
+            )
+        return armed
+    armed = armed._replace(
+        sp_all_gather=_build_sp_collective_op(mesh, axis_name, gather=True),
+        sp_reduce_scatter=_build_sp_collective_op(mesh, axis_name, gather=False),
+    )
+    try:
+        mine: Any = _sp_collectives_selftest(armed, mesh_index, device)
+    except Exception as exc:  # noqa: BLE001 - refuse rather than crash the load
+        mine = f"{type(exc).__name__}: {str(exc)[:300]}"
+    bad = {r: f for r, f in enumerate(_gather(mine)) if f}
+    if bad:
+        logger.error(
+            "SP ascending-mesh collectives self-test failed on %s; keeping "
+            "vLLM's TP collectives.",
+            bad,
+        )
+        return armed._replace(sp_all_gather=None, sp_reduce_scatter=None)
+    for owner in owners:
+        _align_sp_rank_buffer(owner, armed.rank)
+    device_ids = (
+        [int(d.id) for d in mesh.devices.flat] if hasattr(mesh, "devices") else None
+    )
+    logger.info(
+        "SP ascending-mesh collectives armed (%s / %s; %d ranks, device_ids=%s, "
+        "mesh index %d, aligned %d layer-0 rank buffer(s), self-test passed).",
+        SP_ND_ALL_GATHER_OP_NAME,
+        SP_ND_REDUCE_SCATTER_OP_NAME,
+        armed.n,
+        device_ids,
+        mesh_index,
+        len(owners),
+    )
+    return armed
+
+
 def _arm_pair_prequant(
     armed: _Armed,
     mesh: Any,
@@ -1159,15 +1385,22 @@ def _arm_pair_prequant(
     ):
         return armed
     tp_rank = int(tp.rank_in_group)
-    block = [0] * armed.n
-    for index, rank in _gather((mesh_index, tp_rank)):
-        block[index] = rank
-    tp_ranks = tuple(block)
+    if armed.sp_all_gather is not None:
+        # Ascending-mesh SP collectives shard tokens in mesh-index order, so
+        # mesh index i owns row block i directly.
+        tp_ranks = tuple(range(armed.n))
+        shard_owner = mesh_index
+    else:
+        block = [0] * armed.n
+        for index, rank in _gather((mesh_index, tp_rank)):
+            block[index] = rank
+        tp_ranks = tuple(block)
+        shard_owner = tp_rank
     armed = armed._replace(
         pair_prequant=_build_pair_prequant_op(mesh, axis_name, tp_ranks, chips)
     )
     try:
-        mine: Any = _pair_prequant_selftest(armed, tp_rank, device)
+        mine: Any = _pair_prequant_selftest(armed, shard_owner, device)
     except Exception as exc:  # noqa: BLE001 - refuse rather than crash the load
         mine = f"{type(exc).__name__}: {str(exc)[:300]}"
     bad = {r: f for r, f in enumerate(_gather(mine)) if f}
@@ -1181,9 +1414,9 @@ def _arm_pair_prequant(
         return armed._replace(pair_prequant=None)
     logger.info(
         "TPU_FP8_PAIR_MATMUL_KERNEL: SP pair-prequantized matmul fuses the TP "
-        "row-scale all-gather in one call (self-test passed; TP rank at each "
-        "mesh index %s).",
-        block,
+        "row-scale all-gather in one call (self-test passed; shard owner at "
+        "each mesh index %s).",
+        list(tp_ranks),
     )
     return armed
 
@@ -1290,6 +1523,7 @@ def prebuild_small_all_reduce(
         return False
     if armed.lm_head is not None:
         armed = _arm_lm_head(armed, mesh_index, device, tested)
+    armed = _arm_sp_collectives(armed, mesh, EP_AXIS_NAME, mesh_index, device)
     armed = _arm_pair_prequant(armed, mesh, EP_AXIS_NAME, mesh_index, device, chips)
     _ARMED = armed
     logger.info(
