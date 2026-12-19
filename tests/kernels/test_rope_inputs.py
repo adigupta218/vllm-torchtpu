@@ -46,12 +46,23 @@ def _reference(qkv, cos_sin):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("num_q_heads, num_blocks", [(12, 4), (12, 1), (4, 2)])
-def test_rope_qkv_rows_is_bitexact(num_q_heads, num_blocks):
+@pytest.mark.parametrize(
+    "num_q_heads, num_blocks, rows",
+    [
+        (12, 4, 1024),
+        (12, 1, 1024),
+        (12, 1, 1280),
+        (12, 4, 1280),
+        (12, 1, 1536),
+        (12, 4, 1536),
+        (12, 1, 2048),
+        (4, 2, 1024),
+    ],
+)
+def test_rope_qkv_rows_is_bitexact(num_q_heads, num_blocks, rows):
     if jax.default_backend() != "tpu":
         pytest.skip("Requires TPU backend.")
-    rng = np.random.default_rng(num_q_heads * 10 + num_blocks)
-    rows = 1024
+    rng = np.random.default_rng(num_q_heads * 10 + num_blocks + rows)
     num_tokens = rows * num_blocks
     qkv = jnp.asarray(
         2 * rng.standard_normal((num_tokens, (num_q_heads + 2) * D), np.float32),
@@ -94,8 +105,11 @@ def test_rope_qkv_rows_is_bitexact(num_q_heads, num_blocks):
     "rows, num_q_heads, num_kv_heads, head_dim, want",
     [
         (2048, 12, 1, 128, True),
+        (1536, 12, 1, 128, True),
+        (1280, 12, 1, 128, True),
         (512, 4, 1, 128, True),
-        (256, 12, 1, 128, False),  # under one row block
+        (256, 12, 1, 128, True),  # fallback row block
+        (128, 12, 1, 128, False),  # under one row block
         (2048, 12, 2, 128, False),  # q packs per kv head, kv_heads leads
         (2048, 11, 1, 128, False),  # bf16 q heads go in pairs
         (2048, 12, 1, 64, False),
@@ -103,3 +117,21 @@ def test_rope_qkv_rows_is_bitexact(num_q_heads, num_blocks):
 )
 def test_supports(rows, num_q_heads, num_kv_heads, head_dim, want):
     assert rope_inputs.supports(rows, num_q_heads, num_kv_heads, head_dim) is want
+
+
+@pytest.mark.parametrize(
+    "rows, want_block_rows",
+    [
+        (2048, 1024),
+        (1536, 768),
+        (1280, 640),
+        (1024, 1024),
+        (768, 768),
+        (512, 512),
+        (256, 256),
+        (128, 0),
+    ],
+)
+def test_block_rows_for(rows, want_block_rows):
+    assert rope_inputs._block_rows_for(rows) == want_block_rows
+    assert rope_inputs._BLOCK_ROWS == 512
