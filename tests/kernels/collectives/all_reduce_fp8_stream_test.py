@@ -195,6 +195,114 @@ def test_plan_fills_the_vmem_limit_with_the_built_scratch(m):
     assert fp8_stream._NBUF <= prefix <= tiles1 - fp8_stream._NBUF
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("m", [16, 32])
+def test_plan_tail_w3_chunk_layout(m):
+    # Mistral 3.5 decode layer's full fused call (front o_proj + MLP + tail qkv + RoPE).
+    n, h, n1, n2, kx, n3 = 8, 12288, 7168, 12288, 1536, 1792
+    rows1, tiles1, _, tiles2, prefix, vmem = arf._plan(
+        m, h, n1, n2, kx=kx, n=n, out_parts=True, n3=n3, rope=True
+    )
+    assert vmem <= arf._max_vmem_bytes(m)
+    assert fp8_stream._NBUF <= prefix <= tiles1 - fp8_stream._NBUF
+    assert arf._tail_sub_w(h // n) == 512
+    assert arf._tail_sub_w(h // n, m) == (h // n if m <= 16 else 512)
+    assert arf._tail_sub_w(640, m) == 128
+    assert arf._tail_sub_w(384, m) == 384
+    assert arf._tail_sub_w(2048, m) == (1024 if m <= 16 else 512)
+    _, phase1 = arf._scoped(n, m, h, n1, n3, prefix)
+    assert phase1[0].shape == (n, h // n, n3)
+    if m <= 16:
+        assert len(phase1) == 1
+    else:
+        assert len(phase1) == 2
+        assert phase1[1].shape == (m, n3)
+
+
+@pytest.mark.cpu_test
+def test_plan_res_vmem_aliasing():
+    n, h, n1, n2, kx, n3 = 8, 12288, 7168, 12288, 1536, 1792
+    assert arf._res_in_vmem(16, kx)
+    assert not arf._res_in_vmem(32, kx)
+    assert not arf._res_in_vmem(16, None)
+    # Full fused decode call (m=16, kx=1536) omits res_v from scratch while
+    # preserving prefix=18 and leaving >= 384 KiB below the 48 MiB budget for
+    # XLA's VMEM coloring of the aliased residual.
+    _, _, _, _, prefix, vmem = arf._plan(
+        16, h, n1, n2, kx=kx, n=n, out_parts=True, n3=n3, rope=True
+    )
+    assert prefix == 18
+    assert arf._max_vmem_bytes(16) - vmem >= 16 * h * 2
+    s16 = arf._scratch(n, 16, h, n1, n2, kx, prefix, jnp.bfloat16, True, n3, True)
+    s32 = arf._scratch(n, 32, h, n1, n2, kx, prefix, jnp.bfloat16, True, n3, True)
+    # m=16 omits res_v (1), down hs_v (1), and front xq_v/xs_v (2) vs m=32.
+    assert len(s32) == len(s16) + 4
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "out_parts,n3,rope,want_prefix",
+    [
+        (True, 1792, True, 18),  # Mistral-3.5 layers 0..86
+        (False, None, False, 18),  # Mistral-3.5 layer 87
+    ],
+)
+def test_plan_w8a16_front_and_down_scratch(out_parts, n3, rope, want_prefix):
+    n, h, n1, n2, kx = 8, 12288, 7168, 12288, 1536
+    inter = n1 // 2
+    assert arf._w8a16_front(16) and not arf._w8a16_front(32)
+    assert arf._w8a16_down(16) and not arf._w8a16_down(32)
+    _, _, _, _, prefix16, vmem16 = arf._plan(
+        16, h, n1, n2, kx=kx, n=n, out_parts=out_parts, n3=n3, rope=rope
+    )
+    assert prefix16 == want_prefix
+    assert vmem16 <= arf._max_vmem_bytes(16)
+    assert arf._max_vmem_bytes(16) - vmem16 >= 16 * h * 2
+    # At m=16, bf16 (16, inter) uses the exact same tile-padded VMEM as fp8.
+    assert arf._vmem_bytes([arf.pltpu.VMEM((16, inter), jnp.bfloat16)]) == (
+        arf._vmem_bytes([arf.pltpu.VMEM((16, inter), fp8_stream.FP8)])
+    )
+    s16 = arf._scratch(
+        n, 16, h, n1, n2, kx, prefix16, jnp.bfloat16, out_parts, n3, rope
+    )
+    s32 = arf._scratch(
+        n, 32, h, n1, n2, kx, prefix16, jnp.bfloat16, out_parts, n3, rope
+    )
+    assert len(s32) == len(s16) + 4
+    vmem16_refs = [r for r in s16 if r.memory_space == arf.pltpu.MemorySpace.VMEM]
+    vmem32_refs = [r for r in s32 if r.memory_space == arf.pltpu.MemorySpace.VMEM]
+    assert any(r.shape == (16, inter) and r.dtype == jnp.bfloat16 for r in vmem16_refs)
+    assert not any(r.shape == (16, kx) and r.dtype == fp8_stream.FP8 for r in vmem16_refs)
+    assert any(r.shape == (32, inter) and r.dtype == fp8_stream.FP8 for r in vmem32_refs)
+    assert any(r.shape == (32, kx) and r.dtype == fp8_stream.FP8 for r in vmem32_refs)
+    # Whole-piece W8A16 contractions in _front and down_parts use lane-aligned
+    # loaded pieces while keeping acc_x / acc2 in VMEM.
+    front_piece = kx // arf._FRONT_PIECES
+    rows_x = fp8_stream._tile_rows(kx, h)
+    assert front_piece == 768 and front_piece % rows_x == 0 and front_piece > rows_x
+    if out_parts:
+        rows2 = fp8_stream._tile_rows(inter, n2)
+        piece2 = arf._part_rows(inter, h // n, rows2)
+        assert piece2 == 896 and piece2 % rows2 == 0 and piece2 > rows2
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("m", [16, 32])
+def test_plan_coalesced_scales_and_rope_omits_ov(m):
+    n, h, n1, n2, kx, n3 = 8, 12288, 7168, 12288, 1536, 1792
+    assert arf._vmem_bytes([arf.pltpu.VMEM((h,), jnp.float32)]) == h * 4
+    s_rope = arf._scratch(n, m, h, n1, n2, kx, 18, jnp.bfloat16, True, n3, True)
+    s_norope = arf._scratch(n, m, h, n1, n2, kx, 18, jnp.bfloat16, True, n3, False)
+    vmem_rope = [r for r in s_rope if r.memory_space == arf.pltpu.MemorySpace.VMEM]
+    vmem_norope = [r for r in s_norope if r.memory_space == arf.pltpu.MemorySpace.VMEM]
+    # Coalesced flat (h,) F32 buffers for s2_v and sx_v; no (n, w) scale buffers.
+    assert sum(1 for r in vmem_rope if r.shape == (h,) and r.dtype == jnp.float32) == 2
+    assert not any(r.shape == (n, h // n) and r.dtype == jnp.float32 for r in vmem_rope)
+    # rope=True omits dead o_v ((m, n3) bf16).
+    assert not any(r.shape == (m, n3) and r.dtype == jnp.bfloat16 for r in vmem_rope)
+    assert any(r.shape == (m, n3) and r.dtype == jnp.bfloat16 for r in vmem_norope)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.parametrize("m", [16, 32])
@@ -257,7 +365,7 @@ def test_mlp_output_in_parts_matches_the_whole_output(m):
     # Gathered by chip (two TensorCores per chip on tpu7x), and with the
     # second all-reduce and the qkv linear in the MLP call (`tail`): the
     # same bits.
-    chips = sar.device_chips(list(mesh.devices.flat))
+    chips = sar.device_chip_coords(list(mesh.devices.flat))
     if chips is None or sar.chip_routes(chips) is None:
         pytest.skip("needs two devices per chip")
     out, res = _run(mesh, chain(True, chips), args)
@@ -284,8 +392,24 @@ def test_mlp_output_in_parts_matches_the_whole_output(m):
         )
 
     out, res = _run(mesh, tail_call, args)
+    # The residual is bit-identical to the unfused two-call chain.
     np.testing.assert_array_equal(res, want_res)
-    np.testing.assert_array_equal(out, want_out)
+    # The overlapped tail runs W8A16 (bf16 x fp8) without FP8 activation
+    # quantization, so its output must be at least as close to float64 as the
+    # W8A8 reference across every rank.
+    oracle = _oracle(
+        [args[0], args[1], args[10], args[3], args[11], args[12]],
+        want_res,
+        n=n,
+        m=m,
+        h=h,
+        n1=nqkv,
+        n2=None,
+    )
+    scale = np.abs(oracle).max()
+    err = np.abs(out.reshape(n, m, nqkv)[0] - oracle).max() / scale
+    want_err = np.abs(want_out.reshape(n, m, nqkv)[0] - oracle).max() / scale
+    assert err <= want_err + 1e-3, (err, want_err)
 
 
 def _rotate(x, cos, sin):
@@ -344,7 +468,7 @@ def test_tail_rotates_qkv_into_attention_inputs(m, num_q_heads):
         scale(nqkv),
         put(np.tile(cos_sin, (n, 1)), jnp.bfloat16),
     ]
-    chips = sar.device_chips(list(mesh.devices.flat))
+    chips = sar.device_chip_coords(list(mesh.devices.flat))
 
     def call(rope):
         def body(x, res, nw2, rank, w1, s1, w2, s2, nw1, wq, sq, cs):
@@ -390,7 +514,129 @@ def test_tail_rotates_qkv_into_attention_inputs(m, num_q_heads):
         )
         for got, want in ((q[r : r + 1], want_q), (kv[r * m : (r + 1) * m], want_kv)):
             assert got.shape == want.shape
-            np.testing.assert_array_equal(
-                np.asarray(jax.lax.bitcast_convert_type(got, jnp.uint16)),
-                np.asarray(jax.lax.bitcast_convert_type(want, jnp.uint16)),
-            )
+            got_f32 = np.asarray(got.astype(jnp.float32))
+            want_f32 = np.asarray(want.astype(jnp.float32))
+            # Fused RoPE consumes f32 acc3 * inv_rms * s3 directly without the
+            # o_v bf16 round-trip, so rotated heads can differ by ~1 bf16 ULP.
+            scale = max(float(np.abs(want_f32).max()), 1e-6)
+            np.testing.assert_allclose(got_f32, want_f32, rtol=2e-2, atol=2e-2 * scale)
+        # Unrotated v values have identical f32->bf16 rounding and stay bit-exact.
+        got_v = kv[r * m : (r + 1) * m, :, 1, :]
+        want_v = want_kv[:, :, 1, :]
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(got_v, jnp.uint16)),
+            np.asarray(jax.lax.bitcast_convert_type(want_v, jnp.uint16)),
+        )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("m,want_prefix", [(16, 18), (32, 22)])
+def test_plan_final_norm_preserves_prefix_and_vmem(m, want_prefix):
+    # Mistral-3.5 Layer 87 (whole-width down_proj + front o_proj + final_norm):
+    # reusing nw_v and io_sem[1] keeps the exact same prefix and VMEM budget.
+    n, h, n1, n2, kx = 8, 12288, 7168, 12288, 1536
+    base = arf._plan(m, h, n1, n2, kx=kx, n=n)
+    fused = arf._plan(m, h, n1, n2, kx=kx, n=n, final_norm=True)
+    assert fused == base
+    assert fused[4] == want_prefix
+    assert fused[5] <= arf._max_vmem_bytes(m)
+    if m <= 16:
+        assert arf._max_vmem_bytes(m) - fused[5] >= m * h * 2
+    assert arf.supports(n, m, h, n1, n2, kx=kx, final_norm=True)
+    assert not arf.supports(n, m, h, n1, n2, kx=kx, out_parts=True, final_norm=True)
+    assert not arf.supports(
+        n, m, h, n1, n2, kx=kx, out_parts=True, n3=1792, final_norm=True
+    )
+    assert not arf.supports(n, m, h, n1, n2 - 128, kx=kx, final_norm=True)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize("m", [16, 32])
+@pytest.mark.parametrize("with_front", [False, True])
+def test_final_norm_matches_unfused_all_reduce_and_rms_norm(m, with_front):
+    # Layer 87 fused post-stream VMEM all-reduce + final RMSNorm must match the
+    # unfused whole-width call followed by small_all_reduce + fused_add_rms_norm.
+    _needs_tpus()
+    mesh = _mesh()
+    n = mesh.devices.size
+    h, n1, kx = n * 256, 1024, 512
+    rng = np.random.default_rng(m * 10 + int(with_front))
+    sharding = jax.sharding.NamedSharding(mesh, P("d"))
+
+    def put(a, dtype):
+        return jax.device_put(jnp.asarray(a, dtype), sharding)
+
+    def fp8(rows, cols):
+        w = np.clip(rng.standard_normal((n * rows, cols)) * 64.0, -448.0, 448.0)
+        return put(w, jnp.float8_e4m3fn)
+
+    def scale(cols):
+        return put(rng.uniform(0.5, 1.5, n * cols) * 1e-3, jnp.float32)
+
+    def norm_w():
+        return put(np.tile(rng.uniform(0.5, 1.5, h), n), jnp.bfloat16)
+
+    x_cols = kx if with_front else h
+    args = [
+        put(rng.standard_normal((n * m, x_cols)), jnp.bfloat16),
+        put(np.tile(rng.standard_normal((m, h)), (n, 1)), jnp.bfloat16),
+        norm_w(),
+        put(np.arange(n), jnp.int32),
+        fp8(h, n1),
+        scale(n1),
+        fp8(n1 // 2, h),
+        scale(h),
+        norm_w(),
+    ]
+    if with_front:
+        args += [fp8(kx, h), scale(h)]
+    chips = sar.device_chip_coords(list(mesh.devices.flat))
+
+    def unfused_body(*a):
+        x, res, nw, rank, w1, s1, w2, s2, final_nw = a[:9]
+        wx, sx = a[9:11] if with_front else (None, None)
+        out, mid_res = arf.all_reduce_norm_linear(
+            x, res, nw, rank, w1, s1, w2, s2, wx, sx, n=n, eps=EPS, chips=chips
+        )
+        total = sar.all_reduce(out, rank, axis_name="d", n=n, max_bytes=1 << 30)
+        r = (total.astype(jnp.float32) + mid_res.astype(jnp.float32)).astype(
+            jnp.bfloat16
+        )
+        y = r.astype(jnp.float32)
+        y = y * jax.lax.rsqrt(jnp.mean(y * y, axis=1, keepdims=True) + EPS)
+        normed = (y * final_nw.astype(jnp.float32)).astype(jnp.bfloat16)
+        return normed, r
+
+    def fused_body(*a):
+        x, res, nw, rank, w1, s1, w2, s2, final_nw = a[:9]
+        wx, sx = a[9:11] if with_front else (None, None)
+        return arf.all_reduce_norm_linear(
+            x,
+            res,
+            nw,
+            rank,
+            w1,
+            s1,
+            w2,
+            s2,
+            wx,
+            sx,
+            n=n,
+            eps=EPS,
+            chips=chips,
+            final_norm_w=final_nw,
+        )
+
+    want_out, want_res = _run(mesh, unfused_body, args)
+    out, res = _run(mesh, fused_body, args)
+    np.testing.assert_array_equal(res, want_res)
+    for d in range(1, n):
+        np.testing.assert_array_equal(
+            res.reshape(n, m, h)[d], res.reshape(n, m, h)[0]
+        )
+        np.testing.assert_array_equal(
+            out.reshape(n, m, h)[d], out.reshape(n, m, h)[0]
+        )
+    scale_val = max(float(np.abs(want_out).max()), 1e-6)
+    np.testing.assert_allclose(out, want_out, rtol=2e-2, atol=2e-2 * scale_val)

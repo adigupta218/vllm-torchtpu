@@ -106,28 +106,80 @@ def _part_rows(k: int, w: int, rows: int) -> int:
     return piece
 
 
+def _tail_sub_w(w: int, m: int | None = None) -> int:
+    """Sub-chunk width along a rank chunk `w` for the tail's W8A16 matmul:
+    largest divisor of `w` aligned to 256 (1-D bf16 tile) when `w` is a
+    multiple of 256, else to 128 lanes; capped at 1536 for small decode calls
+    (`m <= 16` and 256-aligned `w`) so each rank chunk runs one whole-chunk
+    dot, and at 512 otherwise."""
+    aligned_256 = w % (2 * fp8_stream._LANES) == 0
+    step = 2 * fp8_stream._LANES if aligned_256 else fp8_stream._LANES
+    cap = 1536 if (m is not None and m <= 16 and aligned_256) else 512
+    sub = min(w, cap) // step * step
+    while sub > step and w % sub:
+        sub -= step
+    return max(sub, step)
+
+
 def _rope_heads(n3: int) -> int:
     """q heads of a qkv tail linear of n3 columns (one k and one v head)."""
     return n3 // rope_inputs.HEAD_DIM - 2
 
 
+def _res_in_vmem(m: int, kx: int | None) -> bool:
+    """Keep the residual in VMEM (aliased in place across layers) on small
+    front-linear decode calls (<= 16 rows, 384 KiB at h=12288) so every layer
+    skips the residual HBM read at entry and HBM write/wait at exit."""
+    return m <= 16 and kx is not None
+
+
+def _w8a16_front(m: int) -> bool:
+    """Run the front linear directly in W8A16 (bf16 x fp8) on small decode
+    calls (<= 16 rows), skipping per-row FP8 quantization and omitting
+    xq_v/xs_v from scratch."""
+    return m <= 16
+
+
+def _w8a16_down(m: int) -> bool:
+    """Run the MLP down linear directly in W8A16 (bf16 x fp8) on small decode
+    calls (<= 16 rows): a bf16 (16, inter) activation uses the same tile-padded
+    VMEM as fp8 (sublanes 16 vs 32), while omitting hs_v frees VMEM and skips
+    per-row FP8 quantization."""
+    return m <= 16
+
+
 def _scratch(
-    n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts=False, n3=None, rope=False
+    n,
+    m,
+    h,
+    n1,
+    n2,
+    kx,
+    slots1,
+    norm_dtype,
+    out_parts=False,
+    n3=None,
+    rope=False,
+    final_norm=False,
 ) -> list:
     """The call's scratch, in the order `_kernel` takes it, with `slots1`
     slots for the first weight's prefix and ring; given n3 (a tail linear),
-    without them: `_scoped` holds them."""
+    without them: `_scoped` holds them. `final_norm` reuses `nw_v` and
+    `io_sem[1]` after `head()` finishes reading the first norm weight."""
+    del final_norm
     w = h // n
     nout = n3 if n3 is not None else w if out_parts else n1 if n2 is None else n2
     rows1 = fp8_stream._tile_rows(h, n1)
+    res_buf = [] if _res_in_vmem(m, kx) else [pltpu.VMEM((m, h), BF16)]
+    out_buf = [] if rope else [pltpu.VMEM((m, nout), BF16)]
     w1buf = [] if n3 is not None else [pltpu.VMEM((slots1, rows1, n1), FP8)]
     scratch = [
         *sar.scratch_shapes(n, m, w),
         pltpu.VMEM((m, h), BF16),  # all-reduced sum
-        pltpu.VMEM((m, h), BF16),  # residual
+        *res_buf,  # residual (omitted when aliased in VMEM)
         pltpu.VMEM((h,), norm_dtype),  # norm weight
         pltpu.VMEM((n1,), F32),  # first weight's scale
-        pltpu.VMEM((m, nout), BF16),  # out
+        *out_buf,  # out (omitted when rope=True writes q_v/kv_v directly)
         pltpu.SemaphoreType.DMA((6,)),
         pltpu.VMEM((m, h), FP8),  # quantized normed rows
         pltpu.VMEM((m, 1), F32),
@@ -135,49 +187,58 @@ def _scratch(
         pltpu.SemaphoreType.DMA((slots1,)),
         pltpu.VMEM((m, n1), F32),
     ]
+    down_w8a16 = _w8a16_down(m)
+    h_dtype = BF16 if down_w8a16 else FP8
+    hs_buf = [] if down_w8a16 else [pltpu.VMEM((m, 1), F32)]
     if n2 is not None and out_parts:
         inter = n1 // 2
         piece = _part_rows(inter, w, fp8_stream._tile_rows(inter, n2))
         scratch += [
-            pltpu.VMEM((n, w), F32),  # down scale, one chunk per owner
-            pltpu.VMEM((m, inter), FP8),  # quantized activation
-            pltpu.VMEM((m, 1), F32),
+            pltpu.VMEM((n2,), F32),  # down scale
+            pltpu.VMEM((m, inter), h_dtype),  # activation (bf16 W8A16 or fp8)
+            *hs_buf,  # row scale (omitted for W8A16)
             pltpu.VMEM((_NBUF, piece, w), FP8),  # down ring of column pieces
             pltpu.SemaphoreType.DMA((_NBUF,)),
             pltpu.VMEM((m, w), F32),  # chunk accumulator
             pltpu.VMEM((n - 1, m, w), BF16),  # chunks in flight to their owners
             pltpu.SemaphoreType.DMA((n - 1,)),  # sends
             pltpu.SemaphoreType.DMA((n,)),  # receives, by sender
-            pltpu.SemaphoreType.DMA((n,)),  # down scale chunks
         ]
     elif n2 is not None:
         inter = n1 // 2
         scratch += [
             pltpu.VMEM((n2,), F32),  # down scale
-            pltpu.VMEM((m, inter), FP8),  # quantized activation
-            pltpu.VMEM((m, 1), F32),
+            pltpu.VMEM((m, inter), h_dtype),  # activation (bf16 W8A16 or fp8)
+            *hs_buf,  # row scale (omitted for W8A16)
             pltpu.VMEM((_NBUF, fp8_stream._tile_rows(inter, n2), n2), FP8),  # down ring
             pltpu.SemaphoreType.DMA((_NBUF,)),
             pltpu.VMEM((m, n2), F32),
         ]
     if kx is not None:
+        front_quant = (
+            []
+            if _w8a16_front(m)
+            else [
+                pltpu.VMEM((m, kx), FP8),
+                pltpu.VMEM((m, 1), F32),
+            ]
+        )
         scratch += [
             pltpu.VMEM((m, kx), BF16),  # front input rows
-            pltpu.VMEM((m, kx), FP8),
-            pltpu.VMEM((m, 1), F32),
-            pltpu.VMEM((n, w), F32),  # front scale, one chunk per step
-            pltpu.VMEM((_NBUF, kx // _FRONT_PIECES, w), FP8),  # front weight ring
+            *front_quant,  # quantized rows and scale (omitted for W8A16)
+            pltpu.VMEM((h,), F32),  # front scale
+            pltpu.VMEM((_NBUF, kx // _front_pieces(kx, h), w), FP8),  # front weight ring
             pltpu.SemaphoreType.DMA((_NBUF,)),
             pltpu.VMEM((m, w), F32),  # chunk accumulator
             pltpu.VMEM((n - 1, m, w), BF16),  # chunks in flight to their owners
-            pltpu.SemaphoreType.DMA((n + 1,)),
+            pltpu.SemaphoreType.DMA((2,)),
         ]
     if n3 is not None:
         scratch += [
             pltpu.VMEM((h,), norm_dtype),  # tail norm weight
             pltpu.VMEM((n3,), F32),  # tail weight's scale
             pltpu.SemaphoreType.DMA((2,)),
-            pltpu.SemaphoreType.DMA((h // fp8_stream._tile_rows(h, n3),)),
+            pltpu.SemaphoreType.DMA((n,)),
         ]
     if rope:
         assert n3 is not None, "only a tail linear's output is rotated"
@@ -191,21 +252,21 @@ def _scratch(
     return scratch
 
 
-def _scoped(m, h, n1, n3, slots1) -> tuple[list, list]:
+def _scoped(n, m, h, n1, n3, slots1) -> tuple[list, list]:
     """A tail call's VMEM of its two phases, which `pl.run_scoped` lays over
     each other: the first weight's prefix + ring, then the tail weight (held
-    whole) and its accumulator."""
-    rows1, rows3 = fp8_stream._tile_rows(h, n1), fp8_stream._tile_rows(h, n3)
-    return [pltpu.VMEM((slots1, rows1, n1), FP8)], [
-        pltpu.VMEM((h // rows3, rows3, n3), FP8),
-        pltpu.VMEM((m, n3), F32),
-    ]
+    whole, one row chunk per rank in gather arrival order) and, when m > 16,
+    its accumulator (for m <= 16, the accumulator stays in VREGs)."""
+    rows1 = fp8_stream._tile_rows(h, n1)
+    phase1 = [pltpu.VMEM((n, h // n, n3), FP8)]
+    if m > 16:
+        phase1.append(pltpu.VMEM((m, n3), F32))
+    return [pltpu.VMEM((slots1, rows1, n1), FP8)], phase1
 
 
 def _vmem_bytes(scratch) -> int:
     """VMEM of the scratch's buffers, each padded to whole (sublane, lane)
-    tiles of its dtype; a 1-D buffer counts as one row of tiles, which
-    overstates it by up to the tile's sublanes."""
+    tiles of its dtype (1-D buffers pack linearly across sublanes)."""
     total = 0
     for ref in scratch:
         if ref.memory_space != pltpu.MemorySpace.VMEM:
@@ -213,10 +274,13 @@ def _vmem_bytes(scratch) -> int:
         size = jnp.dtype(ref.dtype).itemsize
         sublanes = 32 // size
         *lead, cols = ref.shape
-        rows = lead.pop() if lead else 1
-        tiles = -(-rows // sublanes) * -(-cols // fp8_stream._LANES)
-        for d in lead:
-            tiles *= d
+        if not lead:
+            tiles = -(-cols // (sublanes * fp8_stream._LANES))
+        else:
+            rows = lead.pop()
+            tiles = -(-rows // sublanes) * -(-cols // fp8_stream._LANES)
+            for d in lead:
+                tiles *= d
         total += tiles * sublanes * fp8_stream._LANES * size
     return total
 
@@ -233,6 +297,7 @@ def _plan(
     n3: int | None = None,
     max_vmem: int | None = None,
     rope: bool = False,
+    final_norm: bool = False,
 ):
     """(rows1, tiles1, rows2, tiles2, prefix, vmem_bytes) of one call, its
     prefix sized to max_vmem (default `_max_vmem_bytes(m)`); with
@@ -248,7 +313,7 @@ def _plan(
     tiles1 = h // rows1
     tile1 = _vmem_bytes([pltpu.VMEM((1, rows1, n1), FP8)])
     # The norm weight's dtype is the caller's: count it as F32.
-    scratch = _scratch(n, m, h, n1, n2, kx, 0, F32, out_parts, n3, rope)
+    scratch = _scratch(n, m, h, n1, n2, kx, 0, F32, out_parts, n3, rope, final_norm)
     fixed = _vmem_bytes(scratch) + _vmem_headroom(m, h)
     if n2 is None:
         return rows1, tiles1, 0, 0, tiles1, fixed + tiles1 * tile1
@@ -265,16 +330,26 @@ def _plan(
         tiles2 = n * (inter // _part_rows(inter, h // n, rows2))
     phases = [slots * tile1]
     if n3 is not None:
-        phases.append(_vmem_bytes(_scoped(m, h, n1, n3, 0)[1]))
+        phases.append(_vmem_bytes(_scoped(n, m, h, n1, n3, 0)[1]))
     return rows1, tiles1, rows2, tiles2, prefix, fixed + max(phases)
+
+
+def _front_pieces(kx: int, h: int) -> int:
+    """Row pieces per rank-sized column chunk of a front linear [kx, h]:
+    `_FRONT_PIECES` when each piece holds whole `fp8_stream` K tiles, else 1."""
+    rows_x = fp8_stream._tile_rows(kx, h)
+    if kx % _FRONT_PIECES == 0 and (kx // _FRONT_PIECES) % rows_x == 0:
+        return _FRONT_PIECES
+    return 1
 
 
 def _front_supported(n: int, h: int, kx: int) -> bool:
     """A front linear [kx, h] whose rank-sized column chunks split into
-    `_FRONT_PIECES` row pieces of whole `fp8_stream` K tiles."""
-    piece = kx // _FRONT_PIECES
+    `_front_pieces(kx, h)` row pieces of whole `fp8_stream` K tiles."""
+    fp = _front_pieces(kx, h)
+    piece = kx // fp
     return (
-        kx % _FRONT_PIECES == 0
+        kx % fp == 0
         and piece % fp8_stream._tile_rows(kx, h) == 0
         and (h // n) % fp8_stream._LANES == 0
     )
@@ -290,6 +365,7 @@ def supports(
     out_parts: bool = False,
     n3: int | None = None,
     rope: bool = False,
+    final_norm: bool = False,
 ) -> bool:
     """Whether one call takes m rows of hidden size h over n ranks, into an
     FP8 [h, n1] matmul or, given n2, a gated MLP with a [h, n1] gate|up and a
@@ -299,7 +375,9 @@ def supports(
     bf16 row tiles, at most fp8_stream.MAX_ROWS rows, lane-aligned weights
     and a VMEM plan under _MAX_VMEM_BYTES; given rope, the tail is a qkv
     projection of an even number of q heads, one k and one v head of 128
-    whose rows the call rotates into RPA v3's packed inputs."""
+    whose rows the call rotates into RPA v3's packed inputs; given final_norm,
+    the whole-width output (width h) is all-reduced from VMEM and fused with
+    the final residual add and RMSNorm."""
     mp = -(-m // sar.tile_rows()) * sar.tile_rows()
     lanes = fp8_stream._LANES
     if not (
@@ -325,6 +403,13 @@ def supports(
         and mp % _ROPE_ROWS == 0
     ):
         return False
+    if final_norm and (
+        out_parts
+        or n3 is not None
+        or rope
+        or (n2 if n2 is not None else n1) != h
+    ):
+        return False
     plan = _plan(
         mp,
         h,
@@ -336,12 +421,25 @@ def supports(
         n3=n3,
         max_vmem=_MAX_VMEM_BYTES,
         rope=rope,
+        final_norm=final_norm,
     )
     return plan[-1] <= _MAX_VMEM_BYTES
 
 
 def _operands_supported(
-    n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail, cos_sin
+    n,
+    x,
+    norm_w,
+    w1,
+    s1,
+    w2,
+    s2,
+    wx,
+    sx,
+    out_parts,
+    tail,
+    cos_sin,
+    final_norm_w=None,
 ) -> bool:
     m = x.shape[0]
     h = norm_w.shape[0]
@@ -365,13 +463,22 @@ def _operands_supported(
         and jnp.issubdtype(cos_sin.dtype, jnp.floating)
     ):
         return False
+    final_norm = final_norm_w is not None
+    if final_norm and not (
+        final_norm_w.shape == (h,)
+        and final_norm_w.dtype == norm_w.dtype
+        and not out_parts
+        and tail is None
+        and not rope
+    ):
+        return False
     return (
         x.dtype == BF16
         and norm_w.shape == (h,)
         and (wx is None or wx.shape[1] == h)
         and (wx is not None or x.shape[1] == h)
         and all(fp8_stream._weight_supported(k, w, s) for k, w, s in weights)
-        and supports(n, m, h, n1, n2, kx, out_parts, n3, rope)
+        and supports(n, m, h, n1, n2, kx, out_parts, n3, rope, final_norm)
     )
 
 
@@ -387,34 +494,45 @@ class _Local:
         pass
 
 
-def _front(me, refs, recv, ar, *, n, w, kx, rows_x, drain):
+def _front(me, refs, recv, ar, *, n, w, kx, rows_x, drain, owners=None, w8a16=False):
     """The all-reduce's first round for a row-parallel front linear: every
-    column chunk of x @ wx is computed in the order its owner rank comes
-    after this one (the own chunk last) and sent to the owner as soon as it
-    is done, while the next chunks' weight streams. The copies in `drain`
-    take the ring's free places once the front's own copies have all
+    column chunk of x @ wx is computed in `owners` order (farthest hops first
+    when chip coordinates are known, own chunk last) and sent to the owner as
+    soon as it is done, while the next chunks' weight streams. The copies in
+    `drain` take the ring's free places once the front's own copies have all
     started, so HBM keeps streaming through the front's last pieces.
-    Returns what `sar.finish` takes."""
-    x_hbm, sx_hbm, wx_hbm, x_v, xq_v, xs_v, sx_v, xbuf, xsem, acc_x, send_v, fsem = refs
+    When `w8a16` is set, the bf16 rows in `x_v` multiply each loaded FP8 piece
+    whole in one dot directly into VMEM `acc_x` without per-row FP8
+    quantization. Returns what `sar.finish` takes."""
+    if w8a16:
+        x_hbm, sx_hbm, wx_hbm, x_v, sx_v, xbuf, xsem, acc_x, send_v, fsem = refs
+        lhs_v, xs_v = x_v, None
+    else:
+        x_hbm, sx_hbm, wx_hbm, x_v, xq_v, xs_v, sx_v, xbuf, xsem, acc_x, send_v, fsem = (
+            refs
+        )
+        lhs_v = xq_v
     _, _, rs_send, rs_recv, _, _, _ = ar
-    piece = kx // _FRONT_PIECES
-    owners = [lax.rem(me + 1 + i, n) for i in range(n)]  # the own chunk last
+    fp = _front_pieces(kx, n * w)
+    piece = kx // fp
+    if owners is None:
+        owners = [lax.rem(me + 1 + i, n) for i in range(n)]  # the own chunk last
 
     def chunk_cols(i):
         return pl.ds(pl.multiple_of(owners[i] * w, w), w)
 
     def weight_copy(q):
-        i, p = divmod(q, _FRONT_PIECES)
+        i, p = divmod(q, fp)
         return pltpu.make_async_copy(
             wx_hbm.at[pl.ds(p * piece, piece), chunk_cols(i)],
             xbuf.at[q % _NBUF],
             xsem.at[q % _NBUF],
         )
 
-    pieces = n * _FRONT_PIECES
-    small = [pltpu.make_async_copy(x_hbm, x_v, fsem.at[0])] + [
-        pltpu.make_async_copy(sx_hbm.at[chunk_cols(i)], sx_v.at[i], fsem.at[1 + i])
-        for i in range(n)
+    pieces = n * fp
+    small = [
+        pltpu.make_async_copy(x_hbm, x_v, fsem.at[0]),
+        pltpu.make_async_copy(sx_hbm, sx_v, fsem.at[1]),
     ]
     for c in small:
         c.start()
@@ -424,31 +542,46 @@ def _front(me, refs, recv, ar, *, n, w, kx, rows_x, drain):
     for d in range(n):
         pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
     small[0].wait()
-    xq_v[...], xs_v[...] = fp8_stream._quantize_rows(x_v[...])
+    if not w8a16:
+        lhs_v[...], xs_v[...] = fp8_stream._quantize_rows(x_v[...])
 
     scatter = []
     for i in range(n):
-        for p in range(_FRONT_PIECES):
-            q = i * _FRONT_PIECES + p
+        for p in range(fp):
+            q = i * fp + p
             weight_copy(q).wait()
-            for j in range(piece // rows_x):
-                k = p * piece + j * rows_x
+            if w8a16:
                 y = jax.lax.dot_general(
-                    xq_v[:, pl.ds(k, rows_x)],
-                    xbuf[q % _NBUF, pl.ds(j * rows_x, rows_x), :],
+                    lhs_v[:, pl.ds(p * piece, piece)],
+                    xbuf[q % _NBUF],
                     fp8_stream._NN,
                     preferred_element_type=F32,
                 )
-                if k == 0:
+                if p == 0:
                     acc_x[...] = y
                 else:
                     acc_x[...] += y
+            else:
+                for j in range(piece // rows_x):
+                    k = p * piece + j * rows_x
+                    y = jax.lax.dot_general(
+                        lhs_v[:, pl.ds(k, rows_x)],
+                        xbuf[q % _NBUF, pl.ds(j * rows_x, rows_x), :],
+                        fp8_stream._NN,
+                        preferred_element_type=F32,
+                    )
+                    if k == 0:
+                        acc_x[...] = y
+                    else:
+                        acc_x[...] += y
             if q + _NBUF < pieces:
                 weight_copy(q + _NBUF).start()
             elif q + _NBUF - pieces < len(drain):
                 drain[q + _NBUF - pieces].start()
-        small[1 + i].wait()
-        part = (acc_x[...] * xs_v[...] * sx_v[pl.ds(i, 1), :]).astype(BF16)
+        if i == 0:
+            small[1].wait()
+        scaled = acc_x[...] if xs_v is None else acc_x[...] * xs_v[...]
+        part = (scaled * sx_v[chunk_cols(i)].reshape(1, w)).astype(BF16)
         if i == n - 1:
             recv[me] = part
             continue
@@ -498,14 +631,45 @@ def _start_from_parts(me, x_ref, ar, then, *, n, w):
     return own, []
 
 
-def _add_norm_quant(total_v, res_v, nw_v, xq_v, xs_v, eps):
-    """residual += the all-reduced sum (rounded to bf16, in res_v), then the
-    RMSNorm of it, quantized per row into xq_v / xs_v."""
-    r = (total_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
-    res_v[...] = r
+def _start_from_vmem(me, x_ref, ar, *, n, w, owners):
+    """Scatter of VMEM x_ref's column chunks without an entry barrier (the
+    call's first all-reduce already synchronized every rank and drained every
+    peer's receive slots before returning). Launches remote copies in `owners`
+    order (farthest hops first on 2x2x1), then copies this rank's own chunk
+    into recv[me]. Returns what `sar.finish` takes."""
+    recv, _, rs_send, rs_recv, _, _, loc = ar
+    scatter = []
+    for i in range(n - 1):
+        t = owners[i]
+        copy = pltpu.make_async_remote_copy(
+            _cols(x_ref, t, w),
+            recv.at[me],
+            rs_send.at[1 + i],
+            rs_recv.at[me],
+            device_id=(t,),
+            device_id_type=_MESH,
+        )
+        copy.start()
+        scatter.append(copy)
+    own = pltpu.make_async_copy(_cols(x_ref, me, w), recv.at[me], loc.at[0])
+    own.start()
+    return own, scatter
+
+
+def _add_norm(total_v, res_in, res_out, nw_v, eps):
+    """residual += the all-reduced sum (rounded to bf16, in res_out), then the
+    RMSNorm of it (bf16)."""
+    r = (total_v[...].astype(F32) + res_in[...].astype(F32)).astype(BF16)
+    res_out[...] = r
     y = r.astype(F32)
     y = y * jax.lax.rsqrt(jnp.mean(y * y, axis=1, keepdims=True) + eps)
-    y = (y * _row(nw_v).astype(F32)).astype(BF16)
+    return (y * _row(nw_v).astype(F32)).astype(BF16)
+
+
+def _add_norm_quant(total_v, res_in, res_out, nw_v, xq_v, xs_v, eps):
+    """residual += the all-reduced sum (rounded to bf16, in res_out), then the
+    RMSNorm of it, quantized per row into xq_v / xs_v."""
+    y = _add_norm(total_v, res_in, res_out, nw_v, eps)
     xq_v[...], xs_v[...] = fp8_stream._quantize_rows(y)
 
 
@@ -525,11 +689,14 @@ def _kernel(
     out_parts,
     x_parts,
     slots1,
-    rows3,
     tiles3,
     scoped,
     chips,
     rope,
+    res_vmem,
+    front_w8a16,
+    down_w8a16,
+    final_norm,
 ):
     gated = tiles2 > 0
     tail = tiles3 > 0
@@ -544,6 +711,10 @@ def _kernel(
     if tail:
         nw3_hbm, s3_hbm, w3_hbm = refs[n_in : n_in + 3]
         n_in += 3
+    final_nw_hbm = None
+    if final_norm:
+        final_nw_hbm = refs[n_in]
+        n_in += 1
     cs_hbm = q_hbm = kv_hbm = out_hbm = None
     if rope:
         cs_hbm = refs[n_in]
@@ -553,8 +724,20 @@ def _kernel(
         out_hbm, res_out_hbm = refs[n_in : n_in + 2]
         scratch = refs[n_in + 2 :]
     ar, scratch = scratch[:7], scratch[7:]
-    total_v, res_v, nw_v, s1_v, o_v, io_sem, xq_v, xs_v = scratch[:8]
-    scratch = scratch[8:]
+    if res_vmem:
+        total_v, nw_v, s1_v = scratch[:3]
+        scratch = scratch[3:]
+        res_in, res_out = res_hbm, res_out_hbm
+    else:
+        total_v, res_v, nw_v, s1_v = scratch[:4]
+        scratch = scratch[4:]
+        res_in = res_out = res_v
+    if rope:
+        o_v = None
+    else:
+        o_v, scratch = scratch[0], scratch[1:]
+    io_sem, xq_v, xs_v = scratch[:3]
+    scratch = scratch[3:]
     # The weight buffers: a tail call lays the first weight's and the tail
     # weight's over each other (`_scoped`), so each is set in its phase.
     bufs = {}
@@ -562,12 +745,17 @@ def _kernel(
         bufs["w1"], scratch = scratch[0], scratch[1:]
     sem1, acc1 = scratch[:2]
     scratch = scratch[2:]
+    hs_v = None
     if gated:
-        (s2_v, hq_v, hs_v, w2buf, sem2, acc2), scratch = scratch[:6], scratch[6:]
+        if down_w8a16:
+            (s2_v, hq_v, w2buf, sem2, acc2), scratch = scratch[:5], scratch[5:]
+        else:
+            (s2_v, hq_v, hs_v, w2buf, sem2, acc2), scratch = scratch[:6], scratch[6:]
     if out_parts:
-        (send2, send2_sem, recv2_sem, s2_sem), scratch = scratch[:4], scratch[4:]
+        (send2, send2_sem, recv2_sem), scratch = scratch[:3], scratch[3:]
     if kx:
-        front_scratch, scratch = scratch[:9], scratch[9:]
+        n_front = 7 if front_w8a16 else 9
+        front_scratch, scratch = scratch[:n_front], scratch[n_front:]
     if tail:
         nw3_v, s3_v, tail_sem, sem3 = scratch[:4]
         scratch = scratch[4:]
@@ -575,14 +763,71 @@ def _kernel(
     if rope:
         cs_v, q_v, kv_v, rope_sem = scratch[:4]
     tiles = tiles1 + tiles2 + tiles3
-    # This rank and the owners of the down weight's rank column chunks, the
-    # next rank's first, the own last; read again in each `pl.run_scoped`
-    # phase, whose body may not close over values of the kernel's.
+    # This rank and the owners of the front/down rank column chunks (farthest
+    # hops first when chip coordinates are known, own chunk last); read again
+    # in each `pl.run_scoped` phase, whose body may not close over values of
+    # the kernel's.
+    scatter_table = (
+        sar.scatter_owners(chips) if chips is not None and len(chips) == n else None
+    )
+    routes = None if chips is None else sar.chip_routes(chips)
     ids = {}
 
-    def read_ids():
-        ids["me"] = rank_ref[0]
-        ids["owners"] = [lax.rem(ids["me"] + 1 + i, n) for i in range(n)]
+    def read_ids(for_tail=False):
+        me = rank_ref[0]
+        ids["me"] = me
+        if scatter_table is not None:
+            ids["owners"] = [
+                sar._pick(me, [row[i] for row in scatter_table]) for i in range(n - 1)
+            ] + [me]
+        else:
+            ids["owners"] = [lax.rem(me + 1 + i, n) for i in range(n)]
+        if for_tail:
+            if routes is not None:
+                sib, cps, scps = routes
+                sb = sar._pick(me, sib)
+                cp = [sar._pick(me, [c[j] for c in cps]) for j in range(len(cps[0]))]
+                scp = [sar._pick(me, [c[j] for c in scps]) for j in range(len(scps[0]))]
+                if chips is not None:
+                    send_order = [
+                        tuple(
+                            sorted(
+                                range(len(c)),
+                                key=lambda j: -sar._chip_distance(
+                                    chips[r], chips[c[j]]
+                                ),
+                            )
+                        )
+                        for r, c in enumerate(cps)
+                    ]
+                    if len(set(send_order)) == 1:
+                        cp_send = [cp[j] for j in send_order[0]]
+                    else:
+                        send_cps = [
+                            tuple(c[j] for j in o) for c, o in zip(cps, send_order)
+                        ]
+                        cp_send = [
+                            sar._pick(me, [c[j] for c in send_cps])
+                            for j in range(len(cps[0]))
+                        ]
+                else:
+                    cp_send = cp
+                ids["sb"] = sb
+                ids["cp"] = cp
+                ids["cp_send"] = cp_send
+                ids["scp"] = scp
+                ids["tail_order"] = [
+                    me,
+                    sb,
+                    *cp[:-1],
+                    *scp[:-1],
+                    cp[-1],
+                    scp[-1],
+                ]
+            else:
+                ids["tail_order"] = [me] + [
+                    lax.rem(me + (n - step), n) for step in range(1, n)
+                ]
 
     piece2 = w2buf.shape[1] if out_parts else rows2
     pieces2 = tiles2 // n
@@ -606,23 +851,27 @@ def _kernel(
             buf, sem, slot = w2buf, sem2, j % _NBUF
         else:
             slot = g - tiles1 - tiles2
-            src, buf, sem = w3_hbm.at[pl.ds(slot * rows3, rows3), :], bufs["w3"], sem3
+            c = ids["tail_order"][slot]
+            src = w3_hbm.at[pl.ds(pl.multiple_of(c * w, w), w), :]
+            buf, sem = bufs["w3"], sem3
         return pltpu.make_async_copy(src, buf.at[slot], sem.at[slot])
 
-    small = [(res_hbm, res_v), (nw_hbm, nw_v), (s1_hbm, s1_v)]
-    if gated and not out_parts:
-        small.append((s2_hbm, s2_v))
-    small = [
-        pltpu.make_async_copy(s, d, io_sem.at[i]) for i, (s, d) in enumerate(small)
-    ]
-
-    def s2_chunk(i):
-        cols = pl.ds(pl.multiple_of(ids["owners"][i] * w, w), w)
-        return pltpu.make_async_copy(s2_hbm.at[cols], s2_v.at[i], s2_sem.at[i])
-
-    read_ids()
-    if out_parts:
-        small += [s2_chunk(i) for i in range(n)]
+    res_in_copy = (
+        None if res_vmem else pltpu.make_async_copy(res_hbm, res_in, io_sem.at[0])
+    )
+    nw_copy = pltpu.make_async_copy(nw_hbm, nw_v, io_sem.at[1])
+    final_nw_copy = (
+        pltpu.make_async_copy(final_nw_hbm, nw_v, io_sem.at[1])
+        if final_norm
+        else None
+    )
+    s1_copy = pltpu.make_async_copy(s1_hbm, s1_v, io_sem.at[2])
+    s2_copy = (
+        pltpu.make_async_copy(s2_hbm, s2_v, io_sem.at[3])
+        if gated
+        else None
+    )
+    small = [c for c in (res_in_copy, nw_copy, s1_copy, s2_copy) if c is not None]
     if tail:
         tail_small = [
             pltpu.make_async_copy(nw3_hbm, nw3_v, tail_sem.at[0]),
@@ -722,6 +971,8 @@ def _kernel(
                 kx=kx,
                 rows_x=rows_x,
                 drain=[weight_copy(g) for g in range(drained)],
+                owners=ids["owners"],
+                w8a16=front_w8a16,
             )
             for g in range(drained, started):
                 weight_copy(g).start()
@@ -735,26 +986,34 @@ def _kernel(
                 started_ar = _start_from_parts(me, x_hbm, ar, start_prefix, n=n, w=w)
             else:
                 start_prefix()
-                started_ar = sar.start(me, x_hbm, ar, n=n, w=w)
+                started_ar = sar.start(me, x_hbm, ar, n=n, w=w, chips=chips)
         sends.extend(sar.finish(me, total_v, ar, started_ar, n=n, w=w, chips=chips))
-        small[0].wait()
-        small[1].wait()
-        _add_norm_quant(total_v, res_v, nw_v, xq_v, xs_v, eps)
-        if not tail:
-            res_copy = pltpu.make_async_copy(res_v, res_out_hbm, io_sem.at[4])
+        if res_in_copy is not None:
+            res_in_copy.wait()
+        nw_copy.wait()
+        _add_norm_quant(total_v, res_in, res_out, nw_v, xq_v, xs_v, eps)
+        if final_nw_copy is not None:
+            # nw_v and io_sem[1] are now dead for the first norm; prefetch the
+            # final norm weight under the MLP weight stream with zero extra VMEM.
+            final_nw_copy.start()
+        if not tail and not final_norm and not res_vmem:
+            res_copy = pltpu.make_async_copy(res_out, res_out_hbm, io_sem.at[4])
             res_copy.start()
 
-        for g in range(started, min(_NBUF, tiles)):
+        init_limit = min(_NBUF, tiles1 + tiles2 if tail else tiles)
+        for g in range(started, init_limit):
             weight_copy(g).start()
-        started = max(started, min(_NBUF, tiles))
+        started = max(started, init_limit)
         stream(0, tiles1, rows1, xq_v, w1buf, acc1)
-        small[2].wait()
+        s1_copy.wait()
         h = (acc1[...] * xs_v[...] * _row(s1_v)).astype(BF16)
         if gated:
             inter = h.shape[1] // 2
-            hq_v[...], hs_v[...] = fp8_stream._quantize_rows(
-                silu_and_mul_bf16(h[:, :inter], h[:, inter:])
-            )
+            act = silu_and_mul_bf16(h[:, :inter], h[:, inter:])
+            if down_w8a16:
+                hq_v[...] = act
+            else:
+                hq_v[...], hs_v[...] = fp8_stream._quantize_rows(act)
         elif not tail:
             o_v[...] = h
         if tail:
@@ -769,8 +1028,10 @@ def _kernel(
         soon as it is done: into column chunk `me` of the owner's output (the
         next call's all-reduce starts from those, `x_parts`), or, given
         to_recv, into receive slot `me` of the owner's all-reduce. Each chunk
-        accumulates the K tiles of the whole-width stream in order. Returns
-        the copies of the own chunk out (none given to_recv)."""
+        accumulates the K tiles of the whole-width stream in order (or, when
+        `down_w8a16` is set, contracts each loaded piece whole in one dot
+        directly into VMEM `acc2`). Returns the copies of the own chunk out
+        (none given to_recv)."""
         recv, _, _, rs_recv, _, _, _ = ar
         me, owners = ids["me"], ids["owners"]
         out_copy = []
@@ -778,21 +1039,36 @@ def _kernel(
             for p in range(pieces2):
                 q = i * pieces2 + p
                 wait(tiles1 + q)
-                for j in range(piece2 // rows2):
-                    k = p * piece2 + j * rows2
+                if down_w8a16:
                     y = jax.lax.dot_general(
-                        hq_v[:, pl.ds(k, rows2)],
-                        w2buf[q % _NBUF, pl.ds(j * rows2, rows2), :],
+                        hq_v[:, pl.ds(p * piece2, piece2)],
+                        w2buf[q % _NBUF],
                         fp8_stream._NN,
                         preferred_element_type=F32,
                     )
-                    if k == 0:
+                    if p == 0:
                         acc2[...] = y
                     else:
                         acc2[...] += y
+                else:
+                    for j in range(piece2 // rows2):
+                        k = p * piece2 + j * rows2
+                        y = jax.lax.dot_general(
+                            hq_v[:, pl.ds(k, rows2)],
+                            w2buf[q % _NBUF, pl.ds(j * rows2, rows2), :],
+                            fp8_stream._NN,
+                            preferred_element_type=F32,
+                        )
+                        if k == 0:
+                            acc2[...] = y
+                        else:
+                            acc2[...] += y
                 refill(tiles1 + q)
-            s2_chunk(i).wait()
-            part = (acc2[...] * hs_v[...] * s2_v[pl.ds(i, 1), :]).astype(BF16)
+            if i == 0:
+                s2_copy.wait()
+            cols = pl.ds(pl.multiple_of(owners[i] * w, w), w)
+            scaled = acc2[...] if hs_v is None else acc2[...] * hs_v[...]
+            part = (scaled * s2_v[cols].reshape(1, w)).astype(BF16)
             if i == n - 1:
                 if to_recv:
                     recv[me] = part
@@ -829,66 +1105,221 @@ def _kernel(
 
         return out_copy
 
-    def tail_linear(w3buf, acc3):
+    def tail_linear(w3buf, acc3=None):
         """The next all-reduce from the down chunks the ranks sent here, its
         residual add and RMSNorm (the tail norm weight), then the tail
         linear from its weight, whose copies the ring starts as the down
-        weight's run out. Leaves its own sends in place of the first
-        all-reduce's, the residual's copy out and the output's."""
+        weight's run out. By linearity of RMSNorm before a linear projection,
+        each rank chunk's residual add, sum-of-squares and W8A16 (bf16 x fp8)
+        tail matmul overlap directly with the hop-ordered gather round, and
+        inv_rms * s3 fuses straight into RoPE packing when rope=True. Leaves
+        its own sends in place of the first all-reduce's, the residual's copy
+        out and the output's."""
         nonlocal started, res_copy, out_copy
         bufs["w3"] = w3buf
-        read_ids()
+        read_ids(for_tail=True)
+        me = ids["me"]
         down_parts(sends, to_recv=True)
         while started < tiles:
             weight_copy(started).start()
             started += 1
-        sends.extend(
-            sar.finish(ids["me"], total_v, ar, (_Local(), []), n=n, w=w, chips=chips)
-        )
+
+        # Reduce the n scatter slots in exact rank order in f32, rounded once
+        # to bf16 (bit-identical to sar.finish).
+        recv, red, _, rs_recv, ag_send, ag_recv, _ = ar
+        acc_r = None
+        for s in range(n):
+
+            @pl.when(s != me)
+            def _peer():
+                pltpu.make_async_copy(recv.at[s], recv.at[s], rs_recv.at[s]).wait_recv()
+
+            v = recv[s].astype(F32)
+            acc_r = v if acc_r is None else acc_r + v
+        red[...] = acc_r.astype(red.dtype)
+
         tail_small[0].wait()
-        _add_norm_quant(total_v, res_v, nw3_v, xq_v, xs_v, eps)
-        res_copy = pltpu.make_async_copy(res_v, res_out_hbm, io_sem.at[4])
-        res_copy.start()
+        h = n * w
+        sub_w = _tail_sub_w(w, total_v.shape[0])
+        nw3_direct = nw3_v.dtype == F32 or w % (2 * fp8_stream._LANES) == 0
+        nw3_row = None if nw3_direct else _row(nw3_v).astype(F32)
         first = tiles1 + tiles2
-        for j in range(tiles3):
-            wait(first + j)
-            y = jax.lax.dot_general(
-                xq_v[:, pl.ds(j * rows3, rows3)],
-                w3buf[j],
-                fp8_stream._NN,
-                preferred_element_type=F32,
-            )
-            if j == 0:
-                acc3[...] = y
-            else:
-                acc3[...] += y
+        ss = None
+        acc3_reg = None
+
+        def process_chunk(c, slot, is_local):
+            nonlocal ss, acc3_reg
+            for k0 in range(0, w, sub_w):
+                col_sub = pl.ds(pl.multiple_of(c * w + k0, sub_w), sub_w)
+                if is_local:
+                    t_sub = red[...] if sub_w == w else red[:, pl.ds(k0, sub_w)]
+                else:
+                    t_sub = total_v[:, col_sub]
+                r_sub = (t_sub.astype(F32) + res_out[:, col_sub].astype(F32)).astype(BF16)
+                res_out[:, col_sub] = r_sub
+                y_sub = r_sub.astype(F32)
+                ss_sub = jnp.sum(y_sub * y_sub, axis=1, keepdims=True)
+                ss = ss_sub if ss is None else ss + ss_sub
+                if nw3_direct:
+                    nw_sub = nw3_v[col_sub].reshape(1, sub_w).astype(F32)
+                else:
+                    nw_sub = nw3_row[:, k0 : k0 + sub_w]
+                    for r in range(1, n):
+                        nw_sub = jnp.where(
+                            c == r,
+                            nw3_row[:, r * w + k0 : r * w + k0 + sub_w],
+                            nw_sub,
+                        )
+                a_sub = (y_sub * nw_sub).astype(BF16)
+                if k0 == 0:
+                    wait(first + slot)
+                rhs = w3buf[slot] if sub_w == w else w3buf[slot, pl.ds(k0, sub_w), :]
+                y = jax.lax.dot_general(
+                    a_sub,
+                    rhs,
+                    fp8_stream._NN,
+                    preferred_element_type=F32,
+                )
+                if acc3 is None:
+                    acc3_reg = y if acc3_reg is None else acc3_reg + y
+                elif slot == 0 and k0 == 0:
+                    acc3[...] = y
+                else:
+                    acc3[...] += y
+
+        ag_sends = []
+        if routes is not None:
+            sb, cp, cp_send, scp = ids["sb"], ids["cp"], ids["cp_send"], ids["scp"]
+            # Launch gather sends farthest hop first ([2-hop, 1-hop_0, 1-hop_1, sb])
+            # so 2-hop diagonal enters ICI first while we process local and 1-hop chunks.
+            for t in [*cp_send, sb]:
+                copy = pltpu.make_async_remote_copy(
+                    red,
+                    _cols(total_v, me, w),
+                    ag_send.at[1 + len(ag_sends)],
+                    ag_recv.at[me],
+                    device_id=(t,),
+                    device_id_type=_MESH,
+                )
+                copy.start()
+                ag_sends.append(copy)
+            # Slot 0: own chunk is already in red.
+            process_chunk(me, 0, is_local=True)
+            # Slot 1: intra-chip sibling arrives fastest.
+            dst_sb = _cols(total_v, sb, w)
+            pltpu.make_async_copy(dst_sb, dst_sb, ag_recv.at[sb]).wait_recv()
+            process_chunk(sb, 1, is_local=False)
+
+            def wait_and_fwd(o):
+                dst = _cols(total_v, o, w)
+                pltpu.make_async_copy(dst, dst, ag_recv.at[o]).wait_recv()
+                copy = pltpu.make_async_remote_copy(
+                    dst,
+                    dst,
+                    ag_send.at[1 + len(ag_sends)],
+                    ag_recv.at[o],
+                    device_id=(sb,),
+                    device_id_type=_MESH,
+                )
+                copy.start()
+                ag_sends.append(copy)
+
+            # Slots 2..n-1: eagerly wait and forward all closer-hop
+            # counterparts (both 1-hop peers on 2x2x1) before computing them so
+            # sibling-forwarded scp[:-1] copies launch immediately instead of
+            # waiting behind cp[0]/scp[0], then wait and forward the farthest
+            # counterpart (2-hop diagonal, launched first above) before
+            # computing scp[:-1] and cp[-1] so the final intra-chip forward of
+            # scp[-1] hides behind 3 full W8A16 chunks on 2x2x1 instead of 1.
+            early = len(cp) - 1
+            for o in cp[:-1]:
+                wait_and_fwd(o)
+            for idx, o in enumerate(cp[:-1]):
+                process_chunk(o, 2 + idx, is_local=False)
+            wait_and_fwd(cp[-1])
+            for idx, so in enumerate(scp[:-1]):
+                sdst = _cols(total_v, so, w)
+                pltpu.make_async_copy(sdst, sdst, ag_recv.at[so]).wait_recv()
+                process_chunk(so, 2 + early + idx, is_local=False)
+            process_chunk(cp[-1], 2 + 2 * early, is_local=False)
+            so_last = scp[-1]
+            sdst_last = _cols(total_v, so_last, w)
+            pltpu.make_async_copy(sdst_last, sdst_last, ag_recv.at[so_last]).wait_recv()
+            process_chunk(so_last, 3 + 2 * early, is_local=False)
+        else:
+            for step in range(1, n):
+                t = lax.rem(me + step, n)
+                copy = pltpu.make_async_remote_copy(
+                    red,
+                    _cols(total_v, me, w),
+                    ag_send.at[step],
+                    ag_recv.at[me],
+                    device_id=(t,),
+                    device_id_type=_MESH,
+                )
+                copy.start()
+                ag_sends.append(copy)
+            process_chunk(me, 0, is_local=True)
+            for step in range(1, n):
+                o = ids["tail_order"][step]
+                dst = _cols(total_v, o, w)
+                pltpu.make_async_copy(dst, dst, ag_recv.at[o]).wait_recv()
+                process_chunk(o, step, is_local=False)
+        sends.extend(ag_sends)
+
+        if not res_vmem:
+            res_copy = pltpu.make_async_copy(res_out, res_out_hbm, io_sem.at[4])
+            res_copy.start()
+        inv_rms = jax.lax.rsqrt(ss * jnp.float32(1.0 / h) + jnp.float32(eps))
         tail_small[1].wait()
-        o_v[...] = (acc3[...] * xs_v[...] * _row(s3_v)).astype(BF16)
         if rope:
             tail_small[2].wait()
-            rotate_into_attention_inputs()
+            rotate_into_attention_inputs(
+                acc3_reg if acc3 is None else acc3,
+                inv_rms,
+                acc_is_ref=acc3 is not None,
+            )
             out_copy = [
                 pltpu.make_async_copy(q_v, q_hbm, rope_sem.at[1]),
                 pltpu.make_async_copy(kv_v, kv_hbm, rope_sem.at[2]),
             ]
         else:
+            acc3_val = acc3_reg if acc3 is None else acc3[...]
+            o_v[...] = (acc3_val * inv_rms * _row(s3_v)).astype(BF16)
             out_copy = [pltpu.make_async_copy(o_v, out_hbm, io_sem.at[5])]
         for c in out_copy:
             c.start()
         finish()
 
-    def rotate_into_attention_inputs():
-        """The tail's qkv rows (in o_v) rotated by their [cos | sin] (cs_v)
-        into the packed q and kv buffers, as rope_inputs.rope_qkv_rows."""
+    def rotate_into_attention_inputs(acc3, inv_rms, *, acc_is_ref=True):
+        """The tail's qkv rows (acc3 * inv_rms * s3_v) rotated by their
+        [cos | sin] (cs_v) into the packed q and kv buffers, directly in f32
+        without the o_v bf16 round-trip. Folds lane-constant inv_rms once into
+        [cos | sin] for all rotated Q/K heads (applying inv_rms directly only
+        to the unrotated V head)."""
         d = rope_inputs.HEAD_DIM
-        heads = o_v.shape[1] // d - 2
-        q_words, kv_words = rope_inputs.word_views(q_v, kv_v, o_v.shape[0], heads)
+        heads = acc3.shape[1] // d - 2
+        q_words, kv_words = rope_inputs.word_views(q_v, kv_v, acc3.shape[0], heads)
         first_half = lax.broadcasted_iota(jnp.int32, (_ROPE_ROWS, d), 1) < d // 2
-        for r0 in range(0, o_v.shape[0], _ROPE_ROWS):
+        if acc3.shape[0] > _ROPE_ROWS:
+            xs_v[...] = inv_rms
+        for r0 in range(0, acc3.shape[0], _ROPE_ROWS):
             rows = pl.ds(r0, _ROPE_ROWS)
+            inv_rows = inv_rms if acc3.shape[0] == _ROPE_ROWS else xs_v[rows, :]
+
+            def head(h_idx, r0=r0, rows=rows, inv_rows=inv_rows):
+                s3_h = s3_v[pl.ds(h_idx * d, d)].reshape(1, d)
+                if acc_is_ref:
+                    a_h = acc3[rows, pl.ds(h_idx * d, d)]
+                else:
+                    a_h = acc3[r0 : r0 + _ROPE_ROWS, h_idx * d : (h_idx + 1) * d]
+                if h_idx == heads + 1:
+                    return a_h * inv_rows * s3_h
+                return a_h * s3_h
+
             rope_inputs.store_rotated_rows(
-                lambda h, rows=rows: o_v[rows, pl.ds(h * d, d)].astype(F32),
-                cs_v[rows, :],
+                head,
+                cs_v[rows, :] * inv_rows,
                 first_half,
                 q_words,
                 kv_words,
@@ -900,7 +1331,8 @@ def _kernel(
     def finish():
         for c in sends:
             c.wait_send()
-        res_copy.wait()
+        if res_copy is not None:
+            res_copy.wait()
         for c in out_copy:
             c.wait()
 
@@ -914,8 +1346,34 @@ def _kernel(
         else:
             if gated:
                 stream(tiles1, tiles2, rows2, hq_v, w2buf, acc2)
-                small[3].wait()
-                o_v[...] = (acc2[...] * hs_v[...] * _row(s2_v)).astype(BF16)
+                s2_copy.wait()
+                scaled = acc2[...] if hs_v is None else acc2[...] * hs_v[...]
+                o_v[...] = (scaled * _row(s2_v)).astype(BF16)
+            if final_norm:
+                # Reuses head()'s all-reduce buffers after draining head()'s
+                # sends: every peer already drained its receive slots before
+                # head()'s gather completed, so no second barrier is needed.
+                for c in sends:
+                    c.wait_send()
+                sends.clear()
+                me = ids["me"]
+                started_ar = _start_from_vmem(
+                    me, o_v, ar, n=n, w=w, owners=ids["owners"]
+                )
+                ar_sends = sar.finish(
+                    me, total_v, ar, started_ar, n=n, w=w, chips=chips
+                )
+                n_scatter = len(started_ar[1])
+                for c in ar_sends[:n_scatter]:
+                    c.wait_send()
+                sends.extend(ar_sends[n_scatter:])
+                final_nw_copy.wait()
+                o_v[...] = _add_norm(total_v, res_out, res_out, nw_v, eps)
+                if not res_vmem:
+                    res_copy = pltpu.make_async_copy(
+                        res_out, res_out_hbm, io_sem.at[4]
+                    )
+                    res_copy.start()
             out_copy = [pltpu.make_async_copy(o_v, out_hbm, io_sem.at[5])]
             out_copy[0].start()
         finish()
@@ -937,9 +1395,23 @@ def _build(
     n3=None,
     chips=None,
     rope=False,
+    final_norm=False,
 ):
+    res_vmem = _res_in_vmem(m, kx)
+    front_w8a16 = _w8a16_front(m)
+    down_w8a16 = _w8a16_down(m)
     rows1, tiles1, rows2, tiles2, prefix, vmem = _plan(
-        m, h, n1, n2, max_prefix, kx, n, out_parts, n3, rope=rope
+        m,
+        h,
+        n1,
+        n2,
+        max_prefix,
+        kx,
+        n,
+        out_parts,
+        n3,
+        rope=rope,
+        final_norm=final_norm,
     )
     w = h // n
     gated = n2 is not None
@@ -947,22 +1419,27 @@ def _build(
     # Peers write their chunks of out_parts' output: kept in HBM.
     parts_out = out_parts and n3 is None
     slots1 = tiles1 if not gated else max(prefix, _NBUF)
-    scratch = _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts, n3, rope)
-    rows3 = 0 if n3 is None else fp8_stream._tile_rows(h, n3)
+    scratch = _scratch(
+        n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts, n3, rope, final_norm
+    )
     rows_x = None if kx is None else fp8_stream._tile_rows(kx, h)
     any_space = pl.BlockSpec(memory_space=pl.ANY)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
-    # The residual crosses attention: kept in HBM, XLA adds no copy around it.
-    # So are x_parts' partials, written to HBM by the previous call's peers.
-    in_specs = [hbm if x_parts else any_space, hbm, hbm, hbm, hbm]
+    res_spec = pl.BlockSpec(memory_space=pltpu.VMEM) if res_vmem else hbm
+    # Small front-linear decode calls (<= 16 rows) keep the residual in VMEM
+    # aliased in place across layers; larger calls keep it in HBM so XLA adds
+    # no copy around it. x_parts' partials stay in HBM (written by peers).
+    in_specs = [hbm if x_parts else any_space, res_spec, hbm, hbm, hbm]
     in_specs += [hbm, hbm] if gated else []
     in_specs += [hbm, hbm] if kx is not None else []
     in_specs += [hbm, hbm, hbm] if n3 is not None else []
     in_specs += [hbm] if rope else []
+    in_specs += [hbm] if final_norm else []
     kind = f"gated_mlp_i{n1 // 2}_n{n2}_p{prefix}" if gated else f"matmul_n{n1}"
     kind += "_scatter" if out_parts else ""
     kind += "" if n3 is None else f"_all_reduce_matmul_n{n3}"
     kind += "_rope" if rope else ""
+    kind += "_final_norm" if final_norm else ""
     front = "" if kx is None else f"matmul_k{kx}_"
     front += "parts_" if x_parts else ""
     if rope:
@@ -977,6 +1454,14 @@ def _build(
         out_shape, out_specs = (pltpu.MemorySpace.HBM((m, nout), BF16),), (hbm,)
     else:
         out_shape, out_specs = (jax.ShapeDtypeStruct((m, nout), BF16),), (any_space,)
+    res_out_shape = (
+        jax.ShapeDtypeStruct((m, h), BF16)
+        if res_vmem
+        else pltpu.MemorySpace.HBM((m, h), BF16)
+    )
+    # Operand 0 is the scalar-prefetch rank, operand 1 is x, operand 2 is
+    # residual; the residual output is always last (index len(out_shape)).
+    aliases = {2: len(out_shape)} if res_vmem else {}
     return pl.pallas_call(
         functools.partial(
             _kernel,
@@ -993,19 +1478,23 @@ def _build(
             out_parts=out_parts,
             x_parts=x_parts,
             slots1=slots1,
-            rows3=rows3,
-            tiles3=0 if n3 is None else h // rows3,
-            scoped=None if n3 is None else _scoped(m, h, n1, n3, slots1),
+            tiles3=0 if n3 is None else n,
+            scoped=None if n3 is None else _scoped(n, m, h, n1, n3, slots1),
             chips=chips,
             rope=rope,
+            res_vmem=res_vmem,
+            front_w8a16=front_w8a16,
+            down_w8a16=down_w8a16,
+            final_norm=final_norm,
         ),
-        out_shape=out_shape + (pltpu.MemorySpace.HBM((m, h), BF16),),
+        out_shape=out_shape + (res_out_shape,),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=in_specs,
-            out_specs=out_specs + (hbm,),
+            out_specs=out_specs + (res_spec,),
             scratch_shapes=scratch,
         ),
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem,
             collective_id=sar.COLLECTIVE_ID,
@@ -1039,6 +1528,7 @@ def all_reduce_norm_linear(
     tail=None,
     chips=None,
     cos_sin=None,
+    final_norm_w=None,
 ):
     """Per-rank body (inside shard_map over the n ranks of the all-reduce):
     with t the sum over the ranks of x or, given the front weight wx [kx, h],
@@ -1065,14 +1555,37 @@ def all_reduce_norm_linear(
     (q, kv, r + u) in place of linear3's output: q and k rotated as
     `rope_inputs.rope_qkv_rows` rotates them, in its packed layouts.
 
+    Given final_norm_w ([h]) on a whole-output call (width h, without
+    out_parts, tail, or cos_sin), all-reduces the linear/MLP output straight
+    from VMEM (with chip-routed gather when `chips` is set), adds it to r,
+    and returns (rms_norm(r + u, final_norm_w, eps), r + u).
+
     chips[r] is the chip of rank r (mesh index), if known: with two ranks
     per chip, the all-reduces gather by chip (`sar.finish`)."""
     if x_parts and wx is not None:
         raise ValueError("x_parts takes no front weight")
     if cos_sin is not None and tail is None:
         raise ValueError("cos_sin rotates a tail linear's output")
+    if final_norm_w is not None and (
+        out_parts or tail is not None or cos_sin is not None
+    ):
+        raise ValueError(
+            "final_norm_w requires a whole-output call without out_parts, tail, or cos_sin"
+        )
     if not _operands_supported(
-        n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail, cos_sin
+        n,
+        x,
+        norm_w,
+        w1,
+        s1,
+        w2,
+        s2,
+        wx,
+        sx,
+        out_parts,
+        tail,
+        cos_sin,
+        final_norm_w,
     ):
         raise ValueError(
             f"all_reduce_fp8_stream does not take x {x.shape} {x.dtype}, "
@@ -1085,6 +1598,7 @@ def all_reduce_norm_linear(
     tr = sar.tile_rows()
     mp = -(-m // tr) * tr
     rope = cos_sin is not None
+    final_norm = final_norm_w is not None
     if mp != m:
         pad = ((0, mp - m), (0, 0))
         x, residual = jnp.pad(x, pad), jnp.pad(residual, pad)
@@ -1112,6 +1626,8 @@ def all_reduce_norm_linear(
         weights += [pin(norm_w3), pin(s3.astype(F32)), pin(w3)]
     if rope:
         weights.append(pin(cos_sin.astype(F32)))
+    if final_norm:
+        weights.append(pin(final_norm_w))
     call = _build(
         n,
         mp,
@@ -1127,11 +1643,13 @@ def all_reduce_norm_linear(
         n3,
         chips,
         rope,
+        final_norm,
     )
+    res_vmem = _res_in_vmem(mp, kx)
     *outs, res = call(
         rank.reshape((1,)).astype(jnp.int32),
         pin(x) if x_parts else x,
-        pin(residual),
+        residual if res_vmem else pin(residual),
         pin(norm_w),
         *weights,
     )

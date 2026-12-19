@@ -192,11 +192,25 @@ def test_mesh_chips_reads_the_coordinates_of_the_mesh_devices(monkeypatch):
     chips = sar._mesh_chips(mesh, "ep")
     assert chips == (0, 0, 1, 1, 2, 2, 3, 3)
     assert kernel_sar.chip_routes(chips) is not None
+    coords = sar._mesh_chip_coords(mesh, "ep")
+    assert coords == (
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 1, 0),
+        (0, 1, 0),
+        (1, 0, 0),
+        (1, 0, 0),
+        (1, 1, 0),
+        (1, 1, 0),
+    )
+    assert kernel_sar.chip_routes(coords) is not None
+    assert kernel_sar.scatter_owners(coords) is not None
 
     # An id torch_tpu does not report (get_pallas_mesh numbers the devices
     # by rank when it has no device assignment): the gather stays direct.
     mesh.devices[0] = SimpleNamespace(id=8)
     assert sar._mesh_chips(mesh, "ep") is None
+    assert sar._mesh_chip_coords(mesh, "ep") is None
 
 
 def test_selftest_sums_are_exact_in_bf16():
@@ -308,3 +322,38 @@ def test_prebuild_arms_on_the_tp_group_mesh_without_ep(monkeypatch):
     assert sar.prebuild_small_all_reduce(torch.device("cpu"), (HIDDEN,)) is True
     assert len(built) == 1 and tuple(built[0].ranks) == RANKS
     assert sar._ARMED is not None and int(sar._ARMED.rank[0]) == 3
+
+
+def test_pair_prequant_scale_gather_dispatch(monkeypatch):
+    calls = []
+
+    def fake_op(x_p, xs_shard, w, ws, rank):
+        calls.append((tuple(x_p.shape), tuple(xs_shard.shape), int(rank[0])))
+        return x_p.new_empty((x_p.shape[0], w.shape[-1]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(sar.envs, "TPU_FP8_PAIR_MATMUL_KERNEL", True)
+    monkeypatch.setattr(
+        sar,
+        "_ARMED",
+        sar._Armed(
+            op=_Op(),
+            ranks=RANKS,
+            n=8,
+            rank=torch.tensor([2], dtype=torch.int32),
+            pair_prequant=fake_op,
+        ),
+    )
+    assert sar.pair_prequant_scale_gather_armed() is True
+    assert sar.pair_prequant_scale_gather_supported(RANKS) is True
+    assert sar.pair_prequant_scale_gather_supported(tuple(range(8, 16))) is False
+    x_p = torch.zeros(2048, 6144, dtype=torch.bfloat16)
+    xs_shard = torch.ones(256, 1, dtype=torch.float32)
+    w = torch.zeros(12288, 1792, dtype=torch.float8_e4m3fn)
+    ws = torch.ones(1792, dtype=torch.float32)
+    out = sar.pair_prequant_scale_gather_matmul(x_p, xs_shard, w, ws)
+    assert out.shape == (2048, 1792) and out.dtype == torch.bfloat16
+    assert calls == [((2048, 6144), (256, 1), 2)]
+    with pytest.raises(ValueError, match="x_scale_shard"):
+        sar.pair_prequant_scale_gather_matmul(
+            x_p, torch.ones(2048, 1, dtype=torch.float32), w, ws
+        )

@@ -129,3 +129,46 @@ def test_chip_routes_cross_each_chip_once():
         assert got == [s for s in range(len(chips)) if s != r]
     assert sar.chip_routes((0, 1, 2, 3)) is None
     assert sar.chip_routes((0, 0, 0, 1)) is None
+
+
+def test_2x2x1_routes_and_scatter_order_by_hop_distance():
+    # 2x2x1 host with arbitrary mesh order (e.g. ids [0, 1, 4, 5, 2, 3, 6, 7]).
+    coords = (
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 1, 0),
+        (0, 1, 0),
+        (1, 0, 0),
+        (1, 0, 0),
+        (1, 1, 0),
+        (1, 1, 0),
+    )
+    sib, cps, scps = sar.chip_routes(coords)
+    assert sib == (1, 0, 3, 2, 5, 4, 7, 6)
+    for r in range(8):
+        # Every rank receives every other rank's chunk exactly once.
+        assert sorted([sib[r], *cps[r], *scps[r]]) == [s for s in range(8) if s != r]
+        # Counterparts are ordered ascending by hop distance: 1-hop, 1-hop, 2-hop.
+        dists = [sar._chip_distance(coords[r], coords[p]) for p in cps[r]]
+        assert dists == [1, 1, 2]
+    # Every send round (2-hop, 1-hop_0, 1-hop_1) is a bijection with no incast.
+    for j in range(3):
+        assert sorted(cps[r][j] for r in range(8)) == list(range(8))
+
+    table = sar.scatter_owners(coords)
+    assert table is not None and len(table) == 8
+    for r in range(8):
+        assert sorted(table[r]) == list(range(8))
+        assert table[r][-1] == r
+        assert table[r][-2] == sib[r]
+        dists = [sar._chip_distance(coords[r], coords[p]) for p in table[r]]
+        assert dists == [2, 2, 1, 1, 1, 1, 0, 0]
+    # Every scatter step is a bijection (Latin square, zero receiver incast).
+    for i in range(8):
+        assert sorted(table[r][i] for r in range(8)) == list(range(8))
+    # Integer chip IDs remain supported (sibling second-to-last, self last).
+    int_table = sar.scatter_owners((0, 0, 1, 1, 2, 2, 3, 3))
+    assert int_table is not None
+    for r in range(8):
+        assert sorted(int_table[r]) == list(range(8))
+        assert int_table[r][-1] == r and int_table[r][-2] == (r ^ 1)

@@ -99,7 +99,7 @@ def scratch_shapes(n: int, m: int, w: int) -> list:
     ]
 
 
-def start(me, x_ref, scratch, *, n, w):
+def start(me, x_ref, scratch, *, n, w, chips=None):
     """Barrier, then the scatter of x_ref's column chunks (the protocol's
     first round). Returns what `finish` takes."""
     recv, _, rs_send, rs_recv, _, _, loc = scratch
@@ -110,9 +110,14 @@ def start(me, x_ref, scratch, *, n, w):
     own.start()
     pl.semaphore_wait(barrier, n)
 
+    table = scatter_owners(chips) if chips is not None and len(chips) == n else None
     scatter = []
     for step in range(1, n):
-        t = lax.rem(me + step, n)
+        t = (
+            lax.rem(me + step, n)
+            if table is None
+            else _pick(me, [row[step - 1] for row in table])
+        )
         copy = pltpu.make_async_remote_copy(
             _cols(x_ref, t, w),
             recv.at[me],
@@ -136,21 +141,140 @@ def device_chips(devices) -> tuple[int, ...] | None:
     return tuple(index.setdefault(tuple(c), len(index)) for c in coords)
 
 
+def device_chip_coords(devices) -> tuple[tuple[int, ...], ...] | None:
+    """The chip coordinates of each of `devices`, or None when a device does
+    not report its coordinates."""
+    coords = [getattr(d, "coords", None) for d in devices]
+    if None in coords:
+        return None
+    return tuple(tuple(int(v) for v in c) for c in coords)
+
+
+def _chip_distance(a, b) -> int:
+    """Manhattan hop distance between two chip coordinates (0 if same chip,
+    1 for distinct opaque integer chip IDs)."""
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return sum(abs(x - y) for x, y in zip(a, b))
+    return 0 if a == b else 1
+
+
+def _grid_2x2(chips):
+    """If `chips` is 8 ranks across a 2x2 grid of 4 two-core chips (e.g. a
+    tpu7x 2x2x1 host), return (rank_to_xyc, xyc_to_rank); else None."""
+    if len(chips) != 8 or not all(isinstance(c, tuple) for c in chips):
+        return None
+    ndim = len(chips[0])
+    if any(len(c) != ndim for c in chips):
+        return None
+    by_chip: dict[tuple[int, ...], list[int]] = {}
+    for r, c in enumerate(chips):
+        by_chip.setdefault(c, []).append(r)
+    if len(by_chip) != 4 or any(len(g) != 2 for g in by_chip.values()):
+        return None
+    axis_vals = [sorted({c[a] for c in by_chip}) for a in range(ndim)]
+    varying = [a for a, vals in enumerate(axis_vals) if len(vals) == 2]
+    if len(varying) != 2 or any(len(vals) not in (1, 2) for vals in axis_vals):
+        return None
+    rank_to_xyc: dict[int, tuple[int, int, int]] = {}
+    xyc_to_rank: dict[tuple[int, int, int], int] = {}
+    for c, group in by_chip.items():
+        x = axis_vals[varying[0]].index(c[varying[0]])
+        y = axis_vals[varying[1]].index(c[varying[1]])
+        for core, r in enumerate(group):
+            rank_to_xyc[r] = (x, y, core)
+            xyc_to_rank[(x, y, core)] = r
+    return rank_to_xyc, xyc_to_rank
+
+
 @functools.cache
-def chip_routes(chips: tuple[int, ...]):
-    """For ranks on chips of two TensorCores each (`chips[r]`, rank r's chip),
-    per rank: its sibling (the chip's other rank), its counterparts (the
-    rank of its core index on each other chip) and its sibling's
+def scatter_owners(chips) -> tuple[tuple[int, ...], ...] | None:
+    """Per-rank destination order for scatter rounds: farthest hops first,
+    intra-chip sibling second-to-last, own rank last.
+
+    On a 2x2 grid of two-core chips (tpu7x 2x2x1), every step is a bijection
+    (no receiver incast) with hop distances (2, 2, 1, 1, 1, 1, 0, 0), and the
+    two cores on each chip alternate X and Y links on 1-hop steps."""
+    if chips is None or len(chips) < 2:
+        return None
+    grid = _grid_2x2(chips)
+    if grid is not None:
+        rank_to_xyc, xyc_to_rank = grid
+        table = []
+        for r in range(8):
+            x, y, c = rank_to_xyc[r]
+            if c == 0:
+                steps = (
+                    (x ^ 1, y ^ 1, 0),
+                    (x ^ 1, y ^ 1, 1),
+                    (x ^ 1, y, 0),
+                    (x, y ^ 1, 0),
+                    (x ^ 1, y, 1),
+                    (x, y ^ 1, 1),
+                    (x, y, 1),
+                    (x, y, 0),
+                )
+            else:
+                steps = (
+                    (x ^ 1, y ^ 1, 1),
+                    (x ^ 1, y ^ 1, 0),
+                    (x, y ^ 1, 1),
+                    (x ^ 1, y, 1),
+                    (x, y ^ 1, 0),
+                    (x ^ 1, y, 0),
+                    (x, y, 0),
+                    (x, y, 1),
+                )
+            table.append(tuple(xyc_to_rank[s] for s in steps))
+        return tuple(table)
+    n = len(chips)
+    table = []
+    for r in range(n):
+        peers = sorted(
+            (p for p in range(n) if p != r),
+            key=lambda p: (-_chip_distance(chips[r], chips[p]), (p - r) % n),
+        )
+        table.append((*peers, r))
+    return tuple(table)
+
+
+@functools.cache
+def chip_routes(chips: tuple[int | tuple[int, ...], ...]):
+    """For ranks on chips of two TensorCores each (`chips[r]`, rank r's chip
+    id or coordinates), per rank: its sibling (the chip's other rank), its
+    counterparts (the rank of its core index on each other chip, ordered by
+    ascending hop distance so closer arrivals forward first) and its sibling's
     counterparts; None for any other layout."""
-    by_chip: dict[int, list[int]] = {}
+    by_chip: dict[int | tuple[int, ...], list[int]] = {}
     for r, c in enumerate(chips):
         by_chip.setdefault(c, []).append(r)
     groups = list(by_chip.values())
     if len(groups) < 2 or any(len(g) != 2 for g in groups):
         return None
+    grid = _grid_2x2(chips)
+    if grid is not None:
+        rank_to_xyc, xyc_to_rank = grid
+        sib = []
+        cps = []
+        for r in range(8):
+            x, y, c = rank_to_xyc[r]
+            sib.append(xyc_to_rank[(x, y, c ^ 1)])
+            if c == 0:
+                order = ((x ^ 1, y, 0), (x, y ^ 1, 0), (x ^ 1, y ^ 1, 0))
+            else:
+                order = ((x, y ^ 1, 1), (x ^ 1, y, 1), (x ^ 1, y ^ 1, 1))
+            cps.append(tuple(xyc_to_rank[s] for s in order))
+        return tuple(sib), tuple(cps), tuple(cps[sib[r]] for r in range(8))
     sib = [g[1 - g.index(r)] for r in range(len(chips)) for g in groups if r in g]
     core = [by_chip[chips[r]].index(r) for r in range(len(chips))]
-    cps = [tuple(g[core[r]] for g in groups if r not in g) for r in range(len(chips))]
+    cps = [
+        tuple(
+            sorted(
+                (g[core[r]] for g in groups if r not in g),
+                key=lambda p: _chip_distance(chips[r], chips[p]),
+            )
+        )
+        for r in range(len(chips))
+    ]
     return tuple(sib), tuple(cps), tuple(cps[sib[r]] for r in range(len(chips)))
 
 
@@ -162,20 +286,39 @@ def _pick(me, table):
     return v
 
 
-def _gather_by_chip(me, red, out_ref, scratch, routes, *, w):
+def _gather_by_chip(me, red, out_ref, scratch, routes, *, w, chips=None):
     """The gather with each chunk crossing to each other chip once: to the
     rank of this rank's core index there, which forwards it to its sibling
-    (half the inter-chip bytes of a copy to every rank). Every receive slot
-    still gets one copy. Returns the sends."""
+    (half the inter-chip bytes of a copy to every rank). Sends start farthest
+    hop first (then closer hops, then sibling), while waits and sibling
+    forwards run closest hop first so 1-hop arrivals forward while 2-hop is in
+    flight. Every receive slot still gets one copy. Returns the sends."""
     _, _, _, _, ag_send, ag_recv, loc = scratch
     sib, cps, scps = routes
     sb = _pick(me, sib)
     cp = [_pick(me, [c[j] for c in cps]) for j in range(len(cps[0]))]
     scp = [_pick(me, [c[j] for c in scps]) for j in range(len(scps[0]))]
-    own_ag = pltpu.make_async_copy(red, _cols(out_ref, me, w), loc.at[1])
-    own_ag.start()
+    if chips is not None:
+        send_order = [
+            tuple(
+                sorted(
+                    range(len(c)),
+                    key=lambda j: -_chip_distance(chips[r], chips[c[j]]),
+                )
+            )
+            for r, c in enumerate(cps)
+        ]
+        if len(set(send_order)) == 1:
+            cp_send = [cp[j] for j in send_order[0]]
+        else:
+            send_cps = [tuple(c[j] for j in o) for c, o in zip(cps, send_order)]
+            cp_send = [
+                _pick(me, [c[j] for c in send_cps]) for j in range(len(cps[0]))
+            ]
+    else:
+        cp_send = cp
     sends = []
-    for t in [sb, *cp]:
+    for t in [*cp_send, sb]:
         copy = pltpu.make_async_remote_copy(
             red,
             _cols(out_ref, me, w),
@@ -186,6 +329,8 @@ def _gather_by_chip(me, red, out_ref, scratch, routes, *, w):
         )
         copy.start()
         sends.append(copy)
+    own_ag = pltpu.make_async_copy(red, _cols(out_ref, me, w), loc.at[1])
+    own_ag.start()
     for o in cp:
         dst = _cols(out_ref, o, w)
         pltpu.make_async_copy(dst, dst, ag_recv.at[o]).wait_recv()
@@ -232,7 +377,10 @@ def finish(me, out_ref, scratch, started, *, n, w, chips=None):
 
     routes = None if chips is None else chip_routes(chips)
     if routes is not None:
-        return (*scatter, *_gather_by_chip(me, red, out_ref, scratch, routes, w=w))
+        return (
+            *scatter,
+            *_gather_by_chip(me, red, out_ref, scratch, routes, w=w, chips=chips),
+        )
     own_ag = pltpu.make_async_copy(red, _cols(out_ref, me, w), loc.at[1])
     own_ag.start()
     gather = []

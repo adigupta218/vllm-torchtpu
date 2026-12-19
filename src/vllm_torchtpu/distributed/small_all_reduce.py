@@ -66,6 +66,7 @@ OP_NAME = "pallas::small_all_reduce"
 NORM_LINEAR_OP_NAME = "pallas::small_all_reduce_norm_linear"
 LM_HEAD_OP_NAME = "pallas::lm_head_all_gather"
 LM_HEAD_SAMPLE_OP_NAME = "pallas::lm_head_sample"
+PAIR_PREQUANT_OP_NAME = "pallas::fp8_pair_prequant_scale_gather"
 # A wrong rank or mesh hangs the self-test in the barrier: dump every stack and
 # exit instead.
 SELFTEST_TIMEOUT_S = 300
@@ -76,9 +77,11 @@ class _Armed(NamedTuple):
     ranks: tuple[int, ...]
     n: int
     rank: torch.Tensor  # int32 [1]: this process's mesh index
-    # (epsilon, gated MLP, front linear, parts, tail linear, rope) -> op, for
-    # TPU_SMALL_ALL_REDUCE_NORM_LINEAR.
-    norm_linear: dict[tuple[float, bool, bool, bool, bool, bool], Any] | None = None
+    # (epsilon, gated MLP, front linear, parts, tail linear, rope, final norm)
+    # -> op, for TPU_SMALL_ALL_REDUCE_NORM_LINEAR.
+    norm_linear: (
+        dict[tuple[float, bool, bool, bool, bool, bool, bool], Any] | None
+    ) = None
     # (x [m, k], this rank's LM head shard [v, k], lm_head_ranks) -> [m, n * v]
     # logits, for TPU_SMALL_ALL_REDUCE_LM_HEAD.
     lm_head: Any = None
@@ -88,6 +91,10 @@ class _Armed(NamedTuple):
     # (x [m, k], LM head shard [v, k], temperatures f32 [m, 1], seed int32 [1],
     # lm_head_ranks) -> int32 [m, 1] token ids, for TPU_LM_HEAD_SAMPLE.
     lm_head_sample: Any = None
+    # (x_p [m, k // 2], x_scale_shard [m // n, 1], w_q [k, n_out],
+    # w_scale [n_out], rank int32 [1]) -> bf16 [m, n_out], for SP
+    # pair-prequantized FP8 matmul with fused row-scale all-gather.
+    pair_prequant: Any = None
 
 
 _ARMED: _Armed | None = None
@@ -178,15 +185,12 @@ def _build_op(mesh: Any, axis_name: str, max_bytes: int) -> Any:
     return op
 
 
-def _mesh_chips(mesh: Any, axis_name: str) -> tuple[int, ...] | None:
-    """The chip of each rank of a 1-D mesh, if the devices report it.
-
-    get_pallas_mesh's devices carry only ids, so the coordinates come from
-    torch_tpu's attributes of every device of the job; None when one of the
-    mesh's ids is not among them."""
+def _mesh_device_attrs(mesh: Any, axis_name: str) -> list[Any] | None:
+    """torch_tpu attributes of each rank of a 1-D mesh, in mesh order, or None
+    when one of the mesh's ids is not among them."""
+    if not hasattr(mesh, "devices"):
+        return None
     from torch_tpu._internal.distributed import tpu_distributed
-
-    from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel
 
     devices = list(mesh.devices.flat)
     if len(devices) != int(mesh.shape[axis_name]):
@@ -195,7 +199,28 @@ def _mesh_chips(mesh: Any, axis_name: str) -> tuple[int, ...] | None:
     attrs = [by_id.get(int(d.id)) for d in devices]
     if None in attrs:
         return None
-    return kernel.device_chips(attrs)
+    return attrs
+
+
+def _mesh_chips(mesh: Any, axis_name: str) -> tuple[int, ...] | None:
+    """The chip of each rank of a 1-D mesh, if the devices report it.
+
+    get_pallas_mesh's devices carry only ids, so the coordinates come from
+    torch_tpu's attributes of every device of the job; None when one of the
+    mesh's ids is not among them."""
+    from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel
+
+    attrs = _mesh_device_attrs(mesh, axis_name)
+    return None if attrs is None else kernel.device_chips(attrs)
+
+
+def _mesh_chip_coords(mesh: Any, axis_name: str) -> tuple[tuple[int, ...], ...] | None:
+    """The chip coordinates of each rank of a 1-D mesh, if the devices report
+    them; None when one of the mesh's ids has no attributes or coordinates."""
+    from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel
+
+    attrs = _mesh_device_attrs(mesh, axis_name)
+    return None if attrs is None else kernel.device_chip_coords(attrs)
 
 
 def _build_norm_linear_op(
@@ -207,8 +232,9 @@ def _build_norm_linear_op(
     parts: bool,
     tail: bool,
     rope: bool,
+    final_norm: bool,
     index: int,
-    chips: tuple[int, ...] | None,
+    chips: tuple[int | tuple[int, ...], ...] | None,
 ) -> Any:
     import functools
 
@@ -221,7 +247,11 @@ def _build_norm_linear_op(
     n = int(mesh.shape[axis_name])
     spec = P(axis_name)
     num_inputs = (
-        (8 if gated else 6) + (2 if front else 0) + (3 if tail else 0) + int(rope)
+        (8 if gated else 6)
+        + (2 if front else 0)
+        + (3 if tail else 0)
+        + int(rope)
+        + int(final_norm)
     )
     num_outputs = 3 if rope else 2
     call = functools.partial(
@@ -239,6 +269,8 @@ def _build_norm_linear_op(
             return call(*args[:-3], tail=tuple(args[-3:]), cos_sin=cos_sin)
         if tail:
             return call(*args[:-3], tail=args[-3:])
+        if final_norm:
+            return call(*args[:-1], final_norm_w=args[-1])
         return call(*args)
 
     sharded = jax.shard_map(
@@ -364,15 +396,55 @@ def _build_norm_linear_op(
             x, residual, norm_w, rank, w1, s1, w2, s2, norm_w3, w3, s3, cos_sin
         )
 
-    assert gated or not (front or tail), "front and tail linears need a gated MLP"
+    def gated_mlp_final_norm(
+        x: jax.Array,
+        residual: jax.Array,
+        norm_w: jax.Array,
+        rank: jax.Array,
+        w1: jax.Array,
+        s1: jax.Array,
+        w2: jax.Array,
+        s2: jax.Array,
+        final_norm_w: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return sharded(x, residual, norm_w, rank, w1, s1, w2, s2, final_norm_w)
+
+    # The final norm's weight comes last, where MistralModel.norm reads it.
+    def front_gated_mlp_final_norm(
+        x: jax.Array,
+        wx: jax.Array,
+        sx: jax.Array,
+        residual: jax.Array,
+        norm_w: jax.Array,
+        rank: jax.Array,
+        w1: jax.Array,
+        s1: jax.Array,
+        w2: jax.Array,
+        s2: jax.Array,
+        final_norm_w: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return sharded(
+            x, residual, norm_w, rank, w1, s1, w2, s2, wx, sx, final_norm_w
+        )
+
+    assert gated or not (front or tail or final_norm), (
+        "front, tail, and final_norm need a gated MLP"
+    )
     assert parts or not tail, "a tail linear finishes a parts all-reduce"
     assert tail or not rope, "only a tail linear's output is rotated"
+    assert not (final_norm and (parts or tail or rope)), (
+        "final_norm runs only on a whole-output gated MLP without parts/tail/rope"
+    )
     if front:
         kind, fn = "front_gated_mlp", front_gated_mlp
         if tail:
             fn = front_gated_mlp_tail_rope if rope else front_gated_mlp_tail
+        elif final_norm:
+            fn = front_gated_mlp_final_norm
     elif tail:
         kind, fn = "gated_mlp", gated_mlp_tail_rope if rope else gated_mlp_tail
+    elif final_norm:
+        kind, fn = "gated_mlp", gated_mlp_final_norm
     else:
         kind, fn = ("gated_mlp", gated_mlp) if gated else ("linear", linear)
     if parts:
@@ -381,6 +453,8 @@ def _build_norm_linear_op(
         kind += "_tail"
     if rope:
         kind += "_rope"
+    if final_norm:
+        kind += "_final_norm"
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"{NORM_LINEAR_OP_NAME}_{kind}_{index}",
@@ -483,6 +557,125 @@ def _build_lm_head_sample_op(mesh: Any, axis_name: str) -> Any:
     return op
 
 
+def _build_pair_prequant_op(
+    mesh: Any,
+    axis_name: str,
+    tp_ranks: tuple[int, ...],
+    chips: tuple[int | tuple[int, ...], ...] | None,
+) -> Any:
+    import functools
+
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.kernels.quantized_matmul import fp8_pair_prequant as kernel
+
+    n = int(mesh.shape[axis_name])
+    body = functools.partial(
+        kernel.pair_prequantized_matmul_gather_scales,
+        axis_name=axis_name,
+        n=n,
+        tp_ranks=tp_ranks,
+        chips=chips,
+    )
+    spec = P(axis_name)
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=(spec,) * 5, out_specs=spec, check_vma=False
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(
+        x_p: jax.Array,
+        x_scale_shard: jax.Array,
+        w_q: jax.Array,
+        w_scale: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        return sharded(x_p, x_scale_shard, w_q, w_scale, rank)
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        PAIR_PREQUANT_OP_NAME,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec,) * 5,
+        output_partition_specs=spec,
+    )
+    op.register_fake(
+        lambda x_p, x_scale_shard, w_q, w_scale, rank: x_p.new_empty(
+            (x_p.shape[0], w_q.shape[-1]), dtype=torch.bfloat16
+        )
+    )
+    return op
+
+
+@torch.compiler.assume_constant_result
+def pair_prequant_scale_gather_armed() -> bool:
+    """Whether the collective pair-prequant scale-gather op is armed."""
+    armed = _ARMED
+    return (
+        armed is not None
+        and armed.pair_prequant is not None
+        and envs.TPU_FP8_PAIR_MATMUL_KERNEL
+    )
+
+
+@torch.compiler.assume_constant_result
+def pair_prequant_scale_gather_supported(ranks: tuple[int, ...]) -> bool:
+    """Whether `pair_prequant_scale_gather_matmul` is armed for `ranks`.
+    Evaluated eagerly under Dynamo."""
+    armed = _ARMED
+    return (
+        armed is not None
+        and armed.pair_prequant is not None
+        and ranks == armed.ranks
+        and envs.TPU_FP8_PAIR_MATMUL_KERNEL
+    )
+
+
+def pair_prequant_scale_gather_matmul(
+    x_p: torch.Tensor,
+    x_scale_shard: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Contracts packed `bf16[m, k // 2]` FP8 byte pairs with `(k, n_out)` FP8
+    weights while gathering this rank's `f32[m // tp, 1]` row-scale shard
+    across the armed TP group inside the Pallas matmul kernel."""
+    armed = _ARMED
+    assert armed is not None and armed.pair_prequant is not None
+    if x_p.ndim != 2 or x_p.dtype != torch.bfloat16:
+        raise ValueError(
+            f"pair_prequant_scale_gather_matmul expects 2-D bfloat16 x_p, "
+            f"got {x_p.dtype} {tuple(x_p.shape)}"
+        )
+    k = x_p.shape[1] * 2
+    if (
+        x_scale_shard.ndim != 2
+        or x_scale_shard.dtype != torch.float32
+        or x_scale_shard.shape[1] != 1
+        or x_scale_shard.shape[0] * armed.n != x_p.shape[0]
+    ):
+        raise ValueError(
+            f"pair_prequant_scale_gather_matmul expects float32 x_scale_shard "
+            f"of shape ({x_p.shape[0] // armed.n}, 1), got "
+            f"{x_scale_shard.dtype} {tuple(x_scale_shard.shape)}"
+        )
+    if weight.ndim != 2 or k != weight.shape[0]:
+        raise ValueError(
+            f"pair_prequant_scale_gather_matmul expects 2-D weight with "
+            f"shape[0] == the activations' k ({k}), got {tuple(weight.shape)}"
+        )
+    return armed.pair_prequant(
+        x_p.contiguous(),
+        x_scale_shard.contiguous(),
+        weight,
+        weight_scale,
+        armed.rank,
+    )
+
+
 @torch.compiler.assume_constant_result
 def lm_head_supported(ranks: tuple[int, ...], v: int, k: int) -> bool:
     """Whether `lm_head_logits` takes a bf16 LM head shard [v, k] over `ranks`
@@ -570,6 +763,7 @@ def norm_linear_supported(
     parts: bool = False,
     n3: int | None = None,
     rope: bool = False,
+    final_norm: bool = False,
 ) -> bool:
     """Whether `all_reduce_norm_linear` takes every decode bucket (up to
     fp8_stream.MAX_ROWS rows) of an all-reduce over `ranks` of width
@@ -578,10 +772,11 @@ def norm_linear_supported(
     gated MLP's output returned as, or the linear's input taken as, the next
     all-reduce's first round, or (given n3 too) reduced in the call and fed
     to a tail [hidden, n3] FP8 linear, (given rope) a qkv projection rotated
-    into the attention kernel's packed inputs: the largest bucket must be one the
-    plain op would also run on the kernel (at most
-    TPU_SMALL_ALL_REDUCE_MAX_BYTES). Evaluated eagerly under Dynamo: the
-    kernel's checks read the TPU info."""
+    into the attention kernel's packed inputs, or (given final_norm) the
+    whole-width MLP output all-reduced from VMEM and fused with the final
+    residual add and RMSNorm: the largest bucket must be one the plain op
+    would also run on the kernel (at most TPU_SMALL_ALL_REDUCE_MAX_BYTES).
+    Evaluated eagerly under Dynamo: the kernel's checks read the TPU info."""
     from vllm_torchtpu.kernels.collectives import all_reduce_fp8_stream as kernel
     from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
 
@@ -589,13 +784,30 @@ def norm_linear_supported(
     return (
         armed is not None
         and armed.norm_linear is not None
-        and (float(eps), n2 is not None, kx is not None, parts, n3 is not None, rope)
+        and (
+            float(eps),
+            n2 is not None,
+            kx is not None,
+            parts,
+            n3 is not None,
+            rope,
+            final_norm,
+        )
         in armed.norm_linear
         and ranks == armed.ranks
         and fp8_stream.MAX_ROWS * hidden * 2 <= envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES
         and all(
             kernel.supports(
-                armed.n, m, hidden, n1, n2, kx, parts and n2 is not None, n3, rope
+                armed.n,
+                m,
+                hidden,
+                n1,
+                n2,
+                kx,
+                parts and n2 is not None,
+                n3,
+                rope,
+                final_norm,
             )
             for m in (1, fp8_stream.MAX_ROWS)
         )
@@ -616,6 +828,7 @@ def all_reduce_norm_linear(
     parts: bool = False,
     tail: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     cos_sin: torch.Tensor | None = None,
+    final_norm_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """(linear(rms_norm(residual + all_reduce(t))), residual + all_reduce(t))
     in one call, where t is x or, given the K-major front weight `wx`, the
@@ -629,13 +842,24 @@ def all_reduce_norm_linear(
     residual it returns otherwise and u the all-reduced MLP output (kernel
     `tail`). Given cos_sin too (the tokens' rotary `[cos | sin]` rows) it
     returns (q, kv, r + u) instead, linear3 being a qkv projection: q and k
-    rotated in the attention kernel's packed inputs (kernel `rope`). Only for
-    an all-reduce `norm_linear_supported` accepted, at most
-    fp8_stream.MAX_ROWS rows."""
+    rotated in the attention kernel's packed inputs (kernel `rope`). Given
+    final_norm_weight on a whole-output gated MLP (without parts, tail, or
+    cos_sin), all-reduces the MLP output from VMEM and returns
+    (rms_norm(r + u, final_norm_weight, eps), r + u). Only for an all-reduce
+    `norm_linear_supported` accepted, at most fp8_stream.MAX_ROWS rows."""
     armed = _ARMED
     assert armed is not None and armed.norm_linear is not None
     rope = cos_sin is not None
-    key = (float(eps), w2 is not None, wx is not None, parts, tail is not None, rope)
+    final_norm = final_norm_weight is not None
+    key = (
+        float(eps),
+        w2 is not None,
+        wx is not None,
+        parts,
+        tail is not None,
+        rope,
+        final_norm,
+    )
     op = armed.norm_linear[key]
     front = () if wx is None else (wx, sx)
     weights = (w1, s1) if w2 is None else (w1, s1, w2, s2)
@@ -648,6 +872,7 @@ def all_reduce_norm_linear(
         *weights,
         *(tail or ()),
         *((cos_sin.contiguous(),) if rope else ()),
+        *((final_norm_weight,) if final_norm else ()),
     )
 
 
@@ -866,6 +1091,103 @@ def _arm_lm_head(
     return armed
 
 
+def _pair_prequant_selftest(
+    armed: _Armed, tp_rank: int, device: torch.device
+) -> list:
+    """Run the collective pair-prequant op on exact integer row scales for both
+    sub-lane-aligned (`direct_xs=False`) and lane-aligned (`direct_xs=True`)
+    shard sizes, verifying every row receives its TP rank's exact scale.
+    Collective: every rank makes the same calls."""
+    import numpy as np
+
+    from vllm_torchtpu.kernels.quantized_matmul import fp8_pair_prequant as kernel
+
+    failures = []
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        k, n_out = 1024, 256
+        # At TP8: m=512 (shard_m=64, direct_xs=False) and m=1024 (shard_m=128,
+        # direct_xs=True).
+        for m in (512, 1024):
+            if m % armed.n != 0 or (m // armed.n) % 8 != 0:
+                continue
+            shard_m = m // armed.n
+            # x_q has 1.0 (e4m3fn = 0x38) in col 0 and 0.0 elsewhere; packed
+            # with PAIR_OFFSET (0x80): col 0 is 0x00B8, rest 0x0080.
+            pairs = torch.full((m, k // 2), kernel.PAIR_OFFSET, dtype=torch.int16)
+            pairs[:, 0] = kernel.PAIR_OFFSET | 0x38
+            x_p = pairs.view(torch.bfloat16).to(device)
+            w_q = torch.zeros((k, n_out), dtype=torch.bfloat16)
+            w_q[0, :] = 1.0
+            w_q = w_q.to(torch.float8_e4m3fn).to(device)
+            w_scale = torch.ones((n_out,), dtype=torch.float32, device=device)
+
+            def _scales(rank_idx: int, sm: int = shard_m) -> np.ndarray:
+                return ((rank_idx * 17 + np.arange(sm)) % 31 + 1).astype(np.float32)
+
+            xs_shard = torch.from_numpy(_scales(tp_rank)[:, None]).to(device)
+            out = armed.pair_prequant(x_p, xs_shard, w_q, w_scale, armed.rank)
+            got = out.to(torch.float32).cpu().numpy()
+            want_rows = np.concatenate([_scales(r) for r in range(armed.n)])
+            want = np.broadcast_to(want_rows[:, None], (m, n_out))
+            if not np.array_equal(got, want):
+                failures.append((m, n_out, k))
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    return failures
+
+
+def _arm_pair_prequant(
+    armed: _Armed,
+    mesh: Any,
+    axis_name: str,
+    mesh_index: int,
+    device: torch.device,
+    chips: tuple[int | tuple[int, ...], ...] | None,
+) -> _Armed:
+    """`armed` with its collective pair-prequant op if supported on this chip
+    and every rank's self-test passed, else without it. Collective."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.kernels.quantized_matmul import fp8_pair_prequant as kernel
+
+    tp = parallel_state.get_tp_group()
+    if not (
+        envs.TPU_FP8_PAIR_MATMUL_KERNEL
+        and hasattr(tp, "rank_in_group")
+        and kernel.supports_chip()
+    ):
+        return armed
+    tp_rank = int(tp.rank_in_group)
+    block = [0] * armed.n
+    for index, rank in _gather((mesh_index, tp_rank)):
+        block[index] = rank
+    tp_ranks = tuple(block)
+    armed = armed._replace(
+        pair_prequant=_build_pair_prequant_op(mesh, axis_name, tp_ranks, chips)
+    )
+    try:
+        mine: Any = _pair_prequant_selftest(armed, tp_rank, device)
+    except Exception as exc:  # noqa: BLE001 - refuse rather than crash the load
+        mine = f"{type(exc).__name__}: {str(exc)[:300]}"
+    bad = {r: f for r, f in enumerate(_gather(mine)) if f}
+    if bad:
+        logger.error(
+            "TPU_FP8_PAIR_MATMUL_KERNEL: the fused scale-gather pair-prequant "
+            "kernel's self-test failed on (rank: [(m, n, k)]) %s; row scales "
+            "keep vLLM's all-gather.",
+            bad,
+        )
+        return armed._replace(pair_prequant=None)
+    logger.info(
+        "TPU_FP8_PAIR_MATMUL_KERNEL: SP pair-prequantized matmul fuses the TP "
+        "row-scale all-gather in one call (self-test passed; TP rank at each "
+        "mesh index %s).",
+        block,
+    )
+    return armed
+
+
 def prebuild_small_all_reduce(
     device: torch.device, hidden_sizes: tuple[int, ...]
 ) -> bool:
@@ -905,23 +1227,35 @@ def prebuild_small_all_reduce(
         mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
         mesh_index = ep_mesh_index()
     assert mesh is not None and mesh_index is not None
-    chips = _mesh_chips(mesh, EP_AXIS_NAME) if _NORM_LINEAR_EPS else None
+    chips = _mesh_chip_coords(mesh, EP_AXIS_NAME)
     armed = _Armed(
         op=_build_op(mesh, EP_AXIS_NAME, max_bytes),
         ranks=tuple(int(r) for r in tp.ranks),
         n=int(mesh.shape[EP_AXIS_NAME]),
         rank=torch.tensor([mesh_index], dtype=torch.int32, device=device),
         norm_linear={
-            (eps, gated, front, parts, tail, rope): _build_norm_linear_op(
-                mesh, EP_AXIS_NAME, eps, gated, front, parts, tail, rope, i, chips
+            (eps, gated, front, parts, tail, rope, final_norm): _build_norm_linear_op(
+                mesh,
+                EP_AXIS_NAME,
+                eps,
+                gated,
+                front,
+                parts,
+                tail,
+                rope,
+                final_norm,
+                i,
+                chips,
             )
             for i, eps in enumerate(sorted(_NORM_LINEAR_EPS))
             for gated, front in ((False, False), (True, False), (True, True))
             for parts in (False, True)
-            for tail, rope in (
-                ((False, False), (True, False), (True, True))
+            for tail, rope, final_norm in (
+                ((False, False, False), (True, False, False), (True, True, False))
                 if gated and parts
-                else ((False, False),)
+                else ((False, False, False), (False, False, True))
+                if gated and not parts
+                else ((False, False, False),)
             )
         },
         lm_head=(
@@ -956,6 +1290,7 @@ def prebuild_small_all_reduce(
         return False
     if armed.lm_head is not None:
         armed = _arm_lm_head(armed, mesh_index, device, tested)
+    armed = _arm_pair_prequant(armed, mesh, EP_AXIS_NAME, mesh_index, device, chips)
     _ARMED = armed
     logger.info(
         "TP all-reduce of at most %d bytes per device runs on the small "
