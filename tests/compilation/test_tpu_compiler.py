@@ -2489,4 +2489,81 @@ class TestModelDirectoryCacheKey:
 )
 def test_code_layout_overrides(monkeypatch, limit, size, expected):
     monkeypatch.setenv("TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", limit)
+    monkeypatch.delenv("TPU_PREFILL_ND_HIER_DUAL_SC_RS", raising=False)
+    monkeypatch.delenv("TPU_PREFILL_FUSIONS_BUFFERING_LEVEL", raising=False)
+    assert tpu_compiler_module.code_layout_overrides(size) == expected
+
+
+@pytest.mark.parametrize(
+    "enabled, size, expected",
+    [
+        ("0", 1024, {}),
+        ("1", None, {}),
+        ("1", 16, {"xla_tpu_enable_deduplicated_calls": "DISABLED"}),
+        ("1", 64, {"xla_tpu_enable_deduplicated_calls": "DISABLED"}),
+        ("1", 512, {}),
+        (
+            "1",
+            1024,
+            {
+                "xla_tpu_enable_sparse_core_hierarchical_reduce_scatter": "true",
+                "xla_tpu_use_single_sparse_core_for_reduce_scatter_offload": "false",
+                "xla_all_gather_latency_bound_threshold_in_bytes": "0",
+            },
+        ),
+        (
+            "1",
+            8192,
+            {
+                "xla_tpu_enable_sparse_core_hierarchical_reduce_scatter": "true",
+                "xla_tpu_use_single_sparse_core_for_reduce_scatter_offload": "false",
+                "xla_all_gather_latency_bound_threshold_in_bytes": "0",
+            },
+        ),
+    ],
+)
+def test_code_layout_overrides_prefill_nd_hier_dual_sc_rs(
+    monkeypatch, enabled, size, expected
+):
+    monkeypatch.setenv("TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", "64")
+    monkeypatch.setenv("TPU_PREFILL_ND_HIER_DUAL_SC_RS", enabled)
+    monkeypatch.delenv("TPU_PREFILL_FUSIONS_BUFFERING_LEVEL", raising=False)
+    assert tpu_compiler_module.code_layout_overrides(size) == expected
+
+
+@pytest.mark.parametrize(
+    "nd_rs, level, size, expected",
+    [
+        ("0", "0", 1024, {}),
+        ("0", "3", None, {}),
+        ("0", "3", 16, {"xla_tpu_enable_deduplicated_calls": "DISABLED"}),
+        ("0", "3", 64, {"xla_tpu_enable_deduplicated_calls": "DISABLED"}),
+        ("0", "3", 512, {}),
+        ("0", "3", 1024, {"xla_tpu_fusions_buffering_level": "3"}),
+        ("0", "3", 8192, {"xla_tpu_fusions_buffering_level": "3"}),
+        (
+            "1",
+            "3",
+            16,
+            {"xla_tpu_enable_deduplicated_calls": "DISABLED"},
+        ),
+        (
+            "1",
+            "3",
+            8192,
+            {
+                "xla_tpu_enable_sparse_core_hierarchical_reduce_scatter": "true",
+                "xla_tpu_use_single_sparse_core_for_reduce_scatter_offload": "false",
+                "xla_all_gather_latency_bound_threshold_in_bytes": "0",
+                "xla_tpu_fusions_buffering_level": "3",
+            },
+        ),
+    ],
+)
+def test_code_layout_overrides_prefill_fusions_buffering_level(
+    monkeypatch, nd_rs, level, size, expected
+):
+    monkeypatch.setenv("TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", "64")
+    monkeypatch.setenv("TPU_PREFILL_ND_HIER_DUAL_SC_RS", nd_rs)
+    monkeypatch.setenv("TPU_PREFILL_FUSIONS_BUFFERING_LEVEL", level)
     assert tpu_compiler_module.code_layout_overrides(size) == expected

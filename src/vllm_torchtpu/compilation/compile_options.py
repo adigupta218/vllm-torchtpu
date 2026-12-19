@@ -39,6 +39,12 @@ class CompileOptions:
     """Call those functions' compiled code directly when one of their cached
     entries' guards accepts the arguments, instead of going through Dynamo's
     frame evaluation on every call (``fast_dispatch``)."""
+    prefill_nd_hier_dual_sc_rs: bool = False
+    """Enable 2D hierarchical dual-SparseCore reduce-scatter plus Hamiltonian-ring
+    all-gather XLA overrides on prefill buckets (>= 1024 tokens)."""
+    prefill_fusions_buffering_level: int = 0
+    """Override ``xla_tpu_fusions_buffering_level`` on prefill buckets
+    (>= 1024 tokens); 0 leaves XLA's Auto default."""
 
 
 def parse(raw: Any) -> CompileOptions:
@@ -69,7 +75,13 @@ def parse(raw: Any) -> CompileOptions:
                 f"additional_config.{SECTION}.{name} must be a "
                 f"{want.__name__}, got {value!r}"
             )
-    return CompileOptions(**raw)
+    opts = CompileOptions(**raw)
+    if opts.prefill_fusions_buffering_level < 0:
+        raise ValueError(
+            f"additional_config.{SECTION}.prefill_fusions_buffering_level "
+            f"must be non-negative, got {opts.prefill_fusions_buffering_level}"
+        )
+    return opts
 
 
 def get(vllm_config: "VllmConfig | None") -> CompileOptions:
@@ -86,8 +98,12 @@ def apply(vllm_config: "VllmConfig | None") -> CompileOptions:
     """Arm this process's ``tpu_compile`` functions with the engine's options."""
     # Imported here, not at the top: parsing and checking the section (the
     # platform does it at startup) needs no torch; only arming does.
-    from vllm_torchtpu.compilation import fast_dispatch
+    from vllm_torchtpu.compilation import fast_dispatch, tpu_compiler
 
     options = get(vllm_config)
     fast_dispatch.configure(fast=options.fast_compiled_call)
+    tpu_compiler.configure_prefill_overrides(
+        nd_hier_dual_sc_rs=options.prefill_nd_hier_dual_sc_rs,
+        fusions_buffering_level=options.prefill_fusions_buffering_level,
+    )
     return options

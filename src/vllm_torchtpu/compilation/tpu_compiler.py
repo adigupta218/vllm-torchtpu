@@ -686,13 +686,53 @@ def _ensure_tuple_output(graph: fx.GraphModule) -> tuple[fx.GraphModule, bool]:
     return graph, True
 
 
+_PREFILL_ND_HIER_DUAL_SC_RS: bool = False
+_PREFILL_FUSIONS_BUFFERING_LEVEL: int = 0
+
+
+def configure_prefill_overrides(
+    *,
+    nd_hier_dual_sc_rs: bool = False,
+    fusions_buffering_level: int = 0,
+) -> None:
+    """Configure default prefill-bucket (>= 1024 tokens) XLA overrides from
+    ``additional_config["tpu_compile"]`` (overridable via env vars)."""
+    global _PREFILL_ND_HIER_DUAL_SC_RS, _PREFILL_FUSIONS_BUFFERING_LEVEL
+    _PREFILL_ND_HIER_DUAL_SC_RS = bool(nd_hier_dual_sc_rs)
+    _PREFILL_FUSIONS_BUFFERING_LEVEL = max(0, int(fusions_buffering_level))
+
+
 def code_layout_overrides(size: int | None) -> dict[str, str]:
     """The XLA options of one bucket's program: without shared code functions
-    when the bucket is at most TPU_NO_CODE_FUNCTIONS_MAX_TOKENS tokens."""
-    limit = envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
-    if size is None or limit == 0 or size > limit:
+    when the bucket is at most TPU_NO_CODE_FUNCTIONS_MAX_TOKENS tokens, with
+    2D hierarchical dual-SparseCore reduce-scatter plus Hamiltonian-ring
+    all-gather overrides on prefill buckets (>= 1024 tokens) when enabled via
+    TPU_PREFILL_ND_HIER_DUAL_SC_RS or ``tpu_compile.prefill_nd_hier_dual_sc_rs``,
+    and with an explicit XLA fusion buffering level on prefill buckets (>= 1024
+    tokens) when set via TPU_PREFILL_FUSIONS_BUFFERING_LEVEL or
+    ``tpu_compile.prefill_fusions_buffering_level``."""
+    if size is None:
         return {}
-    return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+    overrides: dict[str, str] = {}
+    limit = envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
+    if limit != 0 and size <= limit:
+        overrides["xla_tpu_enable_deduplicated_calls"] = "DISABLED"
+    nd_hier = envs.TPU_PREFILL_ND_HIER_DUAL_SC_RS or _PREFILL_ND_HIER_DUAL_SC_RS
+    if os.getenv("TPU_PREFILL_ND_HIER_DUAL_SC_RS", "").strip().lower() in (
+        "0",
+        "false",
+    ):
+        nd_hier = False
+    if nd_hier and size >= 1024:
+        overrides["xla_tpu_enable_sparse_core_hierarchical_reduce_scatter"] = "true"
+        overrides["xla_tpu_use_single_sparse_core_for_reduce_scatter_offload"] = "false"
+        overrides["xla_all_gather_latency_bound_threshold_in_bytes"] = "0"
+    buffering_level = envs.TPU_PREFILL_FUSIONS_BUFFERING_LEVEL
+    if buffering_level == 0 and "TPU_PREFILL_FUSIONS_BUFFERING_LEVEL" not in os.environ:
+        buffering_level = _PREFILL_FUSIONS_BUFFERING_LEVEL
+    if buffering_level > 0 and size >= 1024:
+        overrides["xla_tpu_fusions_buffering_level"] = str(buffering_level)
+    return overrides
 
 
 def code_layout_options(size: int | None):
