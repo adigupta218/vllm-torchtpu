@@ -177,6 +177,15 @@ def apply_prequantized_fp8_linear(
     return quant_method.apply_prequantized(linear, x_q, x_scale)
 
 
+def apply_prequantized_fp8_linear_silu_mul(
+    linear: LinearBase, x_q: torch.Tensor, x_scale: torch.Tensor
+) -> torch.Tensor:
+    """Applies `linear`'s interleaved gate|up pre-quantized FP8 matmul with
+    fused `SiluAndMul` to `(x_q, x_scale)`, returning `[m, inter]`."""
+    quant_method = cast("VllmFp8LinearMethodTPU", linear.quant_method)
+    return quant_method.apply_prequantized_silu_mul(linear, x_q, x_scale)
+
+
 def _uses_fused_scale_gather(packed: bool) -> bool:
     if not packed:
         return False

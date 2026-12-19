@@ -38,6 +38,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.collectives import small_all_reduce as sar
+from vllm_torchtpu.kernels.megablox.gmm_v2 import silu_and_mul_bf16
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
 
 FP8 = jnp.float8_e4m3fn
@@ -45,6 +46,9 @@ FP8 = jnp.float8_e4m3fn
 PAIR_OFFSET = 1 << 7
 _LANES = 128
 _SUBLANES = 8
+# Interleaved [gate_b(256), up_b(256)] block width per half for fused SiluAndMul
+# in `tn = 512` column tiles (2 lane tiles per half).
+_INTERLEAVE_BLOCK = 256
 _MESH = pl.DeviceIdType.MESH
 # Rows unpacked per step of the unpack loop: one FP8 sublane tile.
 _UNPACK_ROWS = 32
@@ -66,22 +70,25 @@ class Plan(NamedTuple):
     resident_x: bool  # whole unpacked x_q in VMEM (else one row block of it)
 
 
-def _vmem_bytes(m: int, k: int, plan: Plan) -> int:
+def _vmem_bytes(m: int, k: int, plan: Plan, *, fuse_silu: bool = False) -> int:
     """VMEM of the pipelined blocks and the unpacked rows."""
     tm, tn = plan.rows, plan.cols
+    out_cols = tn // 2 if fuse_silu else tn
     xp_buffers = 1 if plan.resident_x else 2
     w_buffers = 2 if plan.resident_x else 1
     return (
         xp_buffers * tm * k  # x_p blocks: k // 2 bf16 pairs per row
         + w_buffers * k * tn
-        + 2 * tm * tn * 2  # output blocks
+        + 2 * tm * out_cols * 2  # output blocks
         + 2 * 8 * tm * 4  # x_scale blocks, one sublane tile each
         + 2 * tn * 4
         + (m if plan.resident_x else tm) * k
     )
 
 
-def plan_for(m: int, k: int, n: int, vmem_bytes: int) -> Plan | None:
+def plan_for(
+    m: int, k: int, n: int, vmem_bytes: int, *, fuse_silu: bool = False
+) -> Plan | None:
     """The block plan for ``[m, k] x [k, n]`` in ``vmem_bytes`` of VMEM, or None
     when none fits.
 
@@ -89,6 +96,8 @@ def plan_for(m: int, k: int, n: int, vmem_bytes: int) -> Plan | None:
     unpacked x_q stays resident and the weight streams in column blocks.
     """
     if k % (2 * _LANES) or n % _LANES:
+        return None
+    if fuse_silu and n % (2 * _INTERLEAVE_BLOCK):
         return None
     plans = [Plan(tm, n, False) for tm in _RESIDENT_W_ROWS]
     plans += [
@@ -101,7 +110,9 @@ def plan_for(m: int, k: int, n: int, vmem_bytes: int) -> Plan | None:
         if (
             m % plan.rows == 0
             and n % plan.cols == 0
-            and _vmem_bytes(m, k, plan) <= vmem_bytes - _VMEM_HEADROOM_BYTES
+            and (not fuse_silu or plan.cols % (2 * _INTERLEAVE_BLOCK) == 0)
+            and _vmem_bytes(m, k, plan, fuse_silu=fuse_silu)
+            <= vmem_bytes - _VMEM_HEADROOM_BYTES
         ):
             return plan
     return None
@@ -115,13 +126,14 @@ def supports_chip() -> bool:
         return False
 
 
-def supports(m: int, k: int, n: int) -> bool:
+def supports(m: int, k: int, n: int, *, fuse_silu: bool = False) -> bool:
     """Whether ``pair_prequantized_matmul`` takes ``[m, k] x [k, n]`` on this
     TPU (shapes only, so callable while tracing a torch graph)."""
     info = pltpu.get_tpu_info()
     return (
         info.chip_version in _CHIPS
-        and plan_for(m, k, n, info.vmem_capacity_bytes) is not None
+        and plan_for(m, k, n, info.vmem_capacity_bytes, fuse_silu=fuse_silu)
+        is not None
     )
 
 
@@ -145,11 +157,14 @@ def _use_direct_xs(m: int, plan: Plan, n: int) -> bool:
     )
 
 
-def _collective_vmem_bytes(m: int, k: int, plan: Plan, n: int) -> int:
+def _collective_vmem_bytes(
+    m: int, k: int, plan: Plan, n: int, *, fuse_silu: bool = False
+) -> int:
     """VMEM of the collective scale-gather kernel (single-buffered xp on
     resident_x, single-buffered xs_shard, VMEM-resident xs_all
     [n, 1, shard_m_pad], and optional xs_col [m, _LANES] when not direct_xs)."""
     tm, tn = plan.rows, plan.cols
+    out_cols = tn // 2 if fuse_silu else tn
     shard_m = m // n
     shard_m_pad = -(-shard_m // _LANES) * _LANES
     direct_xs = _use_direct_xs(m, plan, n)
@@ -163,7 +178,7 @@ def _collective_vmem_bytes(m: int, k: int, plan: Plan, n: int) -> int:
     return (
         xp_buffers * tm * k
         + w_buffers * k * tn
-        + 2 * tm * tn * 2
+        + 2 * tm * out_cols * 2
         + xs_vmem
         + 2 * tn * 4
         + (m if plan.resident_x else tm) * k
@@ -171,7 +186,13 @@ def _collective_vmem_bytes(m: int, k: int, plan: Plan, n: int) -> int:
 
 
 def collective_plan_for(
-    m: int, k: int, n_out: int, n: int, vmem_bytes: int
+    m: int,
+    k: int,
+    n_out: int,
+    n: int,
+    vmem_bytes: int,
+    *,
+    fuse_silu: bool = False,
 ) -> Plan | None:
     """The block plan for ``[m, k] x [k, n_out]`` with fused n-rank scale
     gather, or None when none fits."""
@@ -181,6 +202,8 @@ def collective_plan_for(
     if shard_m % _SUBLANES != 0:
         return None
     if k % (2 * _LANES) or n_out % _LANES:
+        return None
+    if fuse_silu and n_out % (2 * _INTERLEAVE_BLOCK):
         return None
     plans = [Plan(tm, n_out, False) for tm in _RESIDENT_W_ROWS]
     plans += [
@@ -193,11 +216,49 @@ def collective_plan_for(
         if (
             m % plan.rows == 0
             and n_out % plan.cols == 0
-            and _collective_vmem_bytes(m, k, plan, n)
+            and (not fuse_silu or plan.cols % (2 * _INTERLEAVE_BLOCK) == 0)
+            and _collective_vmem_bytes(m, k, plan, n, fuse_silu=fuse_silu)
             <= vmem_bytes - _VMEM_HEADROOM_BYTES
         ):
             return plan
     return None
+
+
+def _apply_interleaved_silu_mul(acc: jax.Array) -> jax.Array:
+    """Applies `silu_and_mul_bf16` in VREGs to `[tm, tn]` laid out in contiguous
+    `[gate_b(_INTERLEAVE_BLOCK), up_b(_INTERLEAVE_BLOCK)]` column blocks,
+    returning `[tm, tn // 2]` bf16 in original channel order."""
+    tn = acc.shape[1]
+    nb = tn // (2 * _INTERLEAVE_BLOCK)
+    if nb == 1:
+        return silu_and_mul_bf16(
+            acc[:, :_INTERLEAVE_BLOCK], acc[:, _INTERLEAVE_BLOCK:]
+        )
+    return jnp.concatenate(
+        [
+            silu_and_mul_bf16(
+                acc[:, b * 2 * _INTERLEAVE_BLOCK : (b * 2 + 1) * _INTERLEAVE_BLOCK],
+                acc[
+                    :,
+                    (b * 2 + 1) * _INTERLEAVE_BLOCK : (b * 2 + 2) * _INTERLEAVE_BLOCK,
+                ],
+            )
+            for b in range(nb)
+        ],
+        axis=1,
+    )
+
+
+def _interleaved_silu_and_mul_bf16(h: jax.Array) -> jax.Array:
+    """XLA fallback: applies `silu_and_mul_bf16` to `[m, 2 * inter]` laid out
+    in contiguous `[gate_b(_INTERLEAVE_BLOCK), up_b(_INTERLEAVE_BLOCK)]` blocks,
+    returning `[m, inter]` bf16 in original channel order."""
+    m, n_out = h.shape
+    blocks = n_out // (2 * _INTERLEAVE_BLOCK)
+    h_blocks = h.reshape(m, blocks, 2, _INTERLEAVE_BLOCK)
+    gate = h_blocks[:, :, 0, :].reshape(m, n_out // 2)
+    up = h_blocks[:, :, 1, :].reshape(m, n_out // 2)
+    return silu_and_mul_bf16(gate, up)
 
 
 def _unpack_rows(xp_ref, xq_ref, src_row: int, dst_row, kh: int):
@@ -211,9 +272,11 @@ def _unpack_rows(xp_ref, xq_ref, src_row: int, dst_row, kh: int):
     xq_ref[out, kh:] = jax.lax.bitcast_convert_type(hi, FP8)
 
 
-def _kernel(xp_ref, w_ref, xs_ref, ws_ref, o_ref, xq_ref, *, resident_x):
+def _kernel(
+    xp_ref, w_ref, xs_ref, ws_ref, o_ref, xq_ref, *, resident_x, fuse_silu: bool = False
+):
     j, i = pl.program_id(0), pl.program_id(1)
-    tm, tn = o_ref.shape
+    tm, tn = o_ref.shape[0], w_ref.shape[1]
     kh = xp_ref.shape[1]
     row0 = pl.multiple_of(i * tm, tm) if resident_x else 0
 
@@ -232,25 +295,38 @@ def _kernel(xp_ref, w_ref, xs_ref, ws_ref, o_ref, xq_ref, *, resident_x):
     xs = jnp.transpose(jnp.broadcast_to(xs_ref[...], (_LANES, tm)))
     acc = acc * jnp.tile(xs, (1, tn // _LANES))
     acc = acc * ws_ref[...].reshape(1, tn)
-    o_ref[...] = acc.astype(o_ref.dtype)
+    if fuse_silu:
+        o_ref[...] = _apply_interleaved_silu_mul(acc)
+    else:
+        o_ref[...] = acc.astype(o_ref.dtype)
 
 
 def pair_prequantized_matmul(
-    x_p: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_scale: jax.Array
+    x_p: jax.Array,
+    x_scale: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    *,
+    fuse_silu: bool = False,
 ) -> jax.Array:
     """x_p: [m, k // 2] bf16 FP8 byte pairs; x_scale: [m, 1] f32; w_q: [k, n]
-    float8_e4m3fn; w_scale: [n]. Returns [m, n] bf16."""
+    float8_e4m3fn; w_scale: [n]. Returns [m, n] bf16, or [m, n // 2] bf16 when
+    ``fuse_silu`` is True (for weights interleaved in 256-col [gate, up] blocks)."""
     m, kh = x_p.shape
     k, n = w_q.shape
     vmem_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
-    plan = plan_for(m, k, n, vmem_bytes) if k == 2 * kh else None
+    plan = (
+        plan_for(m, k, n, vmem_bytes, fuse_silu=fuse_silu) if k == 2 * kh else None
+    )
     if plan is None or w_q.dtype != FP8 or x_p.dtype != jnp.bfloat16:
         raise ValueError(
             f"pair_prequantized_matmul does not take {x_p.dtype}[{m}, {kh}] pairs "
-            f"x {w_q.dtype}[{k}, {n}]"
+            f"x {w_q.dtype}[{k}, {n}] (fuse_silu={fuse_silu})"
         )
     tm, tn = plan.rows, plan.cols
     nj, ni = n // tn, m // tm
+    out_cols = n // 2 if fuse_silu else n
+    out_tn = tn // 2 if fuse_silu else tn
     if plan.resident_x:
         # After the first column block the pairs are not read again: hold the
         # last block index so no further copies are issued, and single-buffer
@@ -267,7 +343,7 @@ def pair_prequantized_matmul(
             (k, tn), lambda j, i: (0, j), pipeline_mode=pl.Buffered(1)
         )
     return pl.pallas_call(
-        functools.partial(_kernel, resident_x=plan.resident_x),
+        functools.partial(_kernel, resident_x=plan.resident_x, fuse_silu=fuse_silu),
         grid=(nj, ni),
         in_specs=[
             xp_spec,
@@ -275,8 +351,8 @@ def pair_prequantized_matmul(
             pl.BlockSpec((1, tm), lambda j, i: (0, i)),
             pl.BlockSpec((tn,), lambda j, i: (j,)),
         ],
-        out_specs=pl.BlockSpec((tm, tn), lambda j, i: (i, j)),
-        out_shape=jax.ShapeDtypeStruct((m, n), jnp.bfloat16),
+        out_specs=pl.BlockSpec((tm, out_tn), lambda j, i: (i, j)),
+        out_shape=jax.ShapeDtypeStruct((m, out_cols), jnp.bfloat16),
         scratch_shapes=[pltpu.VMEM((m if plan.resident_x else tm, k), FP8)],
         compiler_params=pltpu.CompilerParams(
             # The resident x_q is filled in the first column block.
@@ -284,13 +360,13 @@ def pair_prequantized_matmul(
             vmem_limit_bytes=vmem_bytes,
             disable_bounds_checks=True,
         ),
-        name=f"fp8_pair_prequant_matmul_m{m}_n{n}_k{k}",
+        name=f"fp8_pair_prequant_matmul{'_silu' if fuse_silu else ''}_m{m}_n{n}_k{k}",
         # Without it XLA's scheduler prices the call at zero and stops hiding
         # collectives behind it.
         cost_estimate=pl.CostEstimate(
             flops=2 * m * n * k,
-            transcendentals=0,
-            bytes_accessed=m * k + k * n + 2 * m * n + 4 * (m + n),
+            transcendentals=m * out_cols if fuse_silu else 0,
+            bytes_accessed=m * k + k * n + 2 * m * out_cols + 4 * (m + n),
         ),
     )(x_p, w_q, x_scale.reshape(1, m), w_scale.astype(jnp.float32))
 
@@ -315,9 +391,10 @@ def _collective_kernel(
     direct_xs: bool,
     tp_ranks: tuple[int, ...],
     chips: tuple[int | tuple[int, ...], ...] | None,
+    fuse_silu: bool = False,
 ):
     j, i = pl.program_id(0), pl.program_id(1)
-    tm, tn = o_ref.shape
+    tm, tn = o_ref.shape[0], w_ref.shape[1]
     kh = xp_ref.shape[1]
     row0 = pl.multiple_of(i * tm, tm) if resident_x else 0
     is_first = (j == 0) & (i == 0)
@@ -422,7 +499,10 @@ def _collective_kernel(
         xs = xs_col_ref[pl.ds(xs_row0, tm), :]
     acc = acc * jnp.tile(xs, (1, tn // _LANES))
     acc = acc * ws_ref[...].reshape(1, tn)
-    o_ref[...] = acc.astype(o_ref.dtype)
+    if fuse_silu:
+        o_ref[...] = _apply_interleaved_silu_mul(acc)
+    else:
+        o_ref[...] = acc.astype(o_ref.dtype)
 
     @pl.when(is_last)
     def _wait_sends():
@@ -451,15 +531,21 @@ def pair_prequantized_matmul_gather_scales(
     n: int,
     tp_ranks: tuple[int, ...],
     chips: tuple[int | tuple[int, ...], ...] | None = None,
+    fuse_silu: bool = False,
 ) -> jax.Array:
     """Per-rank body (inside shard_map over an n-rank 1-D TP mesh): computes
     ``pair_prequantized_matmul(x_p, all_gather_tp(x_scale_shard), w_q, w_scale)``
     with the f32 row-scale all-gather fused inside the Pallas kernel via 1-round
     VMEM remote DMAs overlapped with ``_unpack_rows`` and the first ``jnp.dot``.
 
+    When ``fuse_silu`` is True, ``w_q`` and ``w_scale`` are interleaved in
+    contiguous 256-column ``[gate_b, up_b]`` blocks and the kernel applies
+    ``silu_and_mul_bf16`` in VREGs, writing half-width ``bf16[m, n_out // 2]``
+    in the original channel order directly to HBM.
+
     Single-buffers ``xp_spec`` when ``plan.resident_x`` is True (``x_p`` is only
-    read on ``j == 0``), keeping ~11.9 MiB of VMEM headroom on ``m=2048, n=7168``
-    while keeping ``w_spec`` and ``out_spec`` double-buffered.
+    read on ``j == 0``), keeping ~11.9-13.9 MiB of VMEM headroom on
+    ``m=2048, n=7168`` while keeping ``w_spec`` and ``out_spec`` double-buffered.
 
     Falls back to ``lax.all_gather`` + XLA packed matmul on shapes without a
     collective block plan (e.g., ``m=4096, n=7168``).
@@ -469,7 +555,7 @@ def pair_prequantized_matmul_gather_scales(
     info = pltpu.get_tpu_info()
     vmem_bytes = info.vmem_capacity_bytes
     plan = (
-        collective_plan_for(m, k, n_out, n, vmem_bytes)
+        collective_plan_for(m, k, n_out, n, vmem_bytes, fuse_silu=fuse_silu)
         if info.chip_version in _CHIPS
         and k == 2 * kh
         and w_q.dtype == FP8
@@ -485,12 +571,15 @@ def pair_prequantized_matmul_gather_scales(
         lo = (u & 0xFF).astype(jnp.uint8)
         hi = (u >> 8).astype(jnp.uint8)
         x_q = jax.lax.bitcast_convert_type(jnp.concatenate([lo, hi], axis=1), FP8)
-        return xla_prequantized_matmul(
+        out = xla_prequantized_matmul(
             x_q, x_scale, w_q, w_scale, out_dtype=jnp.bfloat16
         )
+        return _interleaved_silu_and_mul_bf16(out) if fuse_silu else out
 
     tm, tn = plan.rows, plan.cols
     nj, ni = n_out // tn, m // tm
+    out_cols = n_out // 2 if fuse_silu else n_out
+    out_tn = tn // 2 if fuse_silu else tn
     shard_m = m // n
     shard_m_pad = -(-shard_m // _LANES) * _LANES
     direct_xs = _use_direct_xs(m, plan, n)
@@ -517,7 +606,7 @@ def pair_prequantized_matmul_gather_scales(
         (1, shard_m_pad), lambda j, i, _: (0, 0), pipeline_mode=pl.Buffered(1)
     )
     ws_spec = pl.BlockSpec((tn,), lambda j, i, _: (j,))
-    out_spec = pl.BlockSpec((tm, tn), lambda j, i, _: (i, j))
+    out_spec = pl.BlockSpec((tm, out_tn), lambda j, i, _: (i, j))
 
     scratch_shapes = [
         pltpu.VMEM((m if plan.resident_x else tm, k), FP8),
@@ -540,8 +629,9 @@ def pair_prequantized_matmul_gather_scales(
             direct_xs=direct_xs,
             tp_ranks=tp_ranks,
             chips=chips,
+            fuse_silu=fuse_silu,
         ),
-        out_shape=jax.ShapeDtypeStruct((m, n_out), jnp.bfloat16),
+        out_shape=jax.ShapeDtypeStruct((m, out_cols), jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(nj, ni),
@@ -556,13 +646,16 @@ def pair_prequantized_matmul_gather_scales(
             disable_semaphore_checks=True,
             **collective,
         ),
-        name=f"fp8_pair_prequant_scale_gather_m{m}_n{n_out}_k{k}_tp{n}",
+        name=(
+            f"fp8_pair_prequant_scale_gather{'_silu' if fuse_silu else ''}"
+            f"_m{m}_n{n_out}_k{k}_tp{n}"
+        ),
         # Without it XLA's scheduler prices the call at zero and stops hiding
         # collectives behind it.
         cost_estimate=pl.CostEstimate(
             flops=2 * m * n_out * k,
-            transcendentals=0,
-            bytes_accessed=m * k + k * n_out + 2 * m * n_out + 4 * (m + n_out),
+            transcendentals=m * out_cols if fuse_silu else 0,
+            bytes_accessed=m * k + k * n_out + 2 * m * out_cols + 4 * (m + n_out),
         ),
     )(
         rank.reshape((1,)).astype(jnp.int32),

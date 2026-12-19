@@ -366,6 +366,8 @@ def supports(
     n3: int | None = None,
     rope: bool = False,
     final_norm: bool = False,
+    *,
+    gate_up_interleave_block: int = 0,
 ) -> bool:
     """Whether one call takes m rows of hidden size h over n ranks, into an
     FP8 [h, n1] matmul or, given n2, a gated MLP with a [h, n1] gate|up and a
@@ -388,6 +390,12 @@ def supports(
     ):
         return False
     if n2 is not None and ((n1 // 2) % lanes or n2 % lanes):
+        return False
+    if gate_up_interleave_block and (
+        n2 is None
+        or gate_up_interleave_block % lanes != 0
+        or (n1 // 2) % gate_up_interleave_block != 0
+    ):
         return False
     if out_parts and n2 != h:
         return False
@@ -440,6 +448,7 @@ def _operands_supported(
     tail,
     cos_sin,
     final_norm_w=None,
+    gate_up_interleave_block=0,
 ) -> bool:
     m = x.shape[0]
     h = norm_w.shape[0]
@@ -478,7 +487,19 @@ def _operands_supported(
         and (wx is None or wx.shape[1] == h)
         and (wx is not None or x.shape[1] == h)
         and all(fp8_stream._weight_supported(k, w, s) for k, w, s in weights)
-        and supports(n, m, h, n1, n2, kx, out_parts, n3, rope, final_norm)
+        and supports(
+            n,
+            m,
+            h,
+            n1,
+            n2,
+            kx,
+            out_parts,
+            n3,
+            rope,
+            final_norm,
+            gate_up_interleave_block=gate_up_interleave_block,
+        )
     )
 
 
@@ -697,6 +718,7 @@ def _kernel(
     front_w8a16,
     down_w8a16,
     final_norm,
+    gate_up_interleave_block=0,
 ):
     gated = tiles2 > 0
     tail = tiles3 > 0
@@ -1006,16 +1028,64 @@ def _kernel(
         started = max(started, init_limit)
         stream(0, tiles1, rows1, xq_v, w1buf, acc1)
         s1_copy.wait()
-        h = (acc1[...] * xs_v[...] * _row(s1_v)).astype(BF16)
         if gated:
-            inter = h.shape[1] // 2
-            act = silu_and_mul_bf16(h[:, :inter], h[:, inter:])
-            if down_w8a16:
-                hq_v[...] = act
+            inter = acc1.shape[1] // 2
+            if gate_up_interleave_block and down_w8a16:
+                # Direct lane-aligned VMEM-sliced loop over [gate_b, up_b]
+                # pairs: zero jnp.split, zero jnp.concatenate, and <= 16 live
+                # VREGs per block (no 224 KiB [16, 7168] BF16 spill).
+                xs = xs_v[...]
+                b_cols = gate_up_interleave_block
+                for b in range(inter // b_cols):
+                    g_off = 2 * b * b_cols
+                    u_off = g_off + b_cols
+                    hq_v[:, pl.ds(b * b_cols, b_cols)] = silu_and_mul_bf16(
+                        acc1[:, pl.ds(g_off, b_cols)]
+                        * xs
+                        * s1_v[pl.ds(g_off, b_cols)].reshape(1, b_cols),
+                        acc1[:, pl.ds(u_off, b_cols)]
+                        * xs
+                        * s1_v[pl.ds(u_off, b_cols)].reshape(1, b_cols),
+                    )
+            elif gate_up_interleave_block:
+                # Two-pass in-place quantize via dead acc1[:, :inter]: since
+                # (b + 1) * b_cols <= 2 * (b + 1) * b_cols, each block's store
+                # never overlaps unread [gate_b', up_b'] pairs (b' > b).
+                xs = xs_v[...]
+                b_cols = gate_up_interleave_block
+                row_max = None
+                for b in range(inter // b_cols):
+                    g_off = 2 * b * b_cols
+                    u_off = g_off + b_cols
+                    act_b = silu_and_mul_bf16(
+                        acc1[:, pl.ds(g_off, b_cols)]
+                        * xs
+                        * s1_v[pl.ds(g_off, b_cols)].reshape(1, b_cols),
+                        acc1[:, pl.ds(u_off, b_cols)]
+                        * xs
+                        * s1_v[pl.ds(u_off, b_cols)].reshape(1, b_cols),
+                    )
+                    acc1[:, pl.ds(b * b_cols, b_cols)] = act_b.astype(F32)
+                    b_max = jnp.max(jnp.abs(act_b), axis=1, keepdims=True).astype(F32)
+                    row_max = b_max if row_max is None else jnp.maximum(row_max, b_max)
+                q_max = float(jnp.finfo(FP8).max)
+                scale = row_max * jnp.float32(1.0 / q_max)
+                scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+                hs_v[...] = scale
+                hq_v[...] = jnp.clip(
+                    acc1[:, pl.ds(0, inter)] * (jnp.float32(1.0) / scale),
+                    -q_max,
+                    q_max,
+                ).astype(FP8)
             else:
-                hq_v[...], hs_v[...] = fp8_stream._quantize_rows(act)
+                h = (acc1[...] * xs_v[...] * _row(s1_v)).astype(BF16)
+                act = silu_and_mul_bf16(h[:, :inter], h[:, inter:])
+                if down_w8a16:
+                    hq_v[...] = act
+                else:
+                    hq_v[...], hs_v[...] = fp8_stream._quantize_rows(act)
         elif not tail:
-            o_v[...] = h
+            o_v[...] = (acc1[...] * xs_v[...] * _row(s1_v)).astype(BF16)
         if tail:
             # The tail's all-reduce reuses this one's buffers: its sends must
             # have left them (and are waited in the phase that made them).
@@ -1396,6 +1466,7 @@ def _build(
     chips=None,
     rope=False,
     final_norm=False,
+    gate_up_interleave_block=0,
 ):
     res_vmem = _res_in_vmem(m, kx)
     front_w8a16 = _w8a16_front(m)
@@ -1440,6 +1511,7 @@ def _build(
     kind += "" if n3 is None else f"_all_reduce_matmul_n{n3}"
     kind += "_rope" if rope else ""
     kind += "_final_norm" if final_norm else ""
+    kind += f"_ib{gate_up_interleave_block}" if gate_up_interleave_block else ""
     front = "" if kx is None else f"matmul_k{kx}_"
     front += "parts_" if x_parts else ""
     if rope:
@@ -1486,6 +1558,7 @@ def _build(
             front_w8a16=front_w8a16,
             down_w8a16=down_w8a16,
             final_norm=final_norm,
+            gate_up_interleave_block=gate_up_interleave_block,
         ),
         out_shape=out_shape + (res_out_shape,),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1529,6 +1602,7 @@ def all_reduce_norm_linear(
     chips=None,
     cos_sin=None,
     final_norm_w=None,
+    gate_up_interleave_block=0,
 ):
     """Per-rank body (inside shard_map over the n ranks of the all-reduce):
     with t the sum over the ranks of x or, given the front weight wx [kx, h],
@@ -1586,6 +1660,7 @@ def all_reduce_norm_linear(
         tail,
         cos_sin,
         final_norm_w,
+        gate_up_interleave_block,
     ):
         raise ValueError(
             f"all_reduce_fp8_stream does not take x {x.shape} {x.dtype}, "
@@ -1644,6 +1719,7 @@ def all_reduce_norm_linear(
         chips,
         rope,
         final_norm,
+        gate_up_interleave_block,
     )
     res_vmem = _res_in_vmem(mp, kx)
     *outs, res = call(

@@ -331,6 +331,10 @@ def test_pair_prequant_scale_gather_dispatch(monkeypatch):
         calls.append((tuple(x_p.shape), tuple(xs_shard.shape), int(rank[0])))
         return x_p.new_empty((x_p.shape[0], w.shape[-1]), dtype=torch.bfloat16)
 
+    def fake_silu_op(x_p, xs_shard, w, ws, rank):
+        calls.append(("silu", tuple(x_p.shape), tuple(xs_shard.shape), int(rank[0])))
+        return x_p.new_empty((x_p.shape[0], w.shape[-1] // 2), dtype=torch.bfloat16)
+
     monkeypatch.setattr(sar.envs, "TPU_FP8_PAIR_MATMUL_KERNEL", True)
     monkeypatch.setattr(
         sar,
@@ -341,9 +345,11 @@ def test_pair_prequant_scale_gather_dispatch(monkeypatch):
             n=8,
             rank=torch.tensor([2], dtype=torch.int32),
             pair_prequant=fake_op,
+            pair_prequant_silu=fake_silu_op,
         ),
     )
     assert sar.pair_prequant_scale_gather_armed() is True
+    assert sar.pair_prequant_scale_gather_silu_armed() is True
     assert sar.pair_prequant_scale_gather_supported(RANKS) is True
     assert sar.pair_prequant_scale_gather_supported(tuple(range(8, 16))) is False
     x_p = torch.zeros(2048, 6144, dtype=torch.bfloat16)
@@ -352,7 +358,16 @@ def test_pair_prequant_scale_gather_dispatch(monkeypatch):
     ws = torch.ones(1792, dtype=torch.float32)
     out = sar.pair_prequant_scale_gather_matmul(x_p, xs_shard, w, ws)
     assert out.shape == (2048, 1792) and out.dtype == torch.bfloat16
-    assert calls == [((2048, 6144), (256, 1), 2)]
+    w_gu = torch.zeros(12288, 7168, dtype=torch.float8_e4m3fn)
+    ws_gu = torch.ones(7168, dtype=torch.float32)
+    out_silu = sar.pair_prequant_scale_gather_matmul(
+        x_p, xs_shard, w_gu, ws_gu, fuse_silu=True
+    )
+    assert out_silu.shape == (2048, 3584) and out_silu.dtype == torch.bfloat16
+    assert calls == [
+        ((2048, 6144), (256, 1), 2),
+        ("silu", (2048, 6144), (256, 1), 2),
+    ]
     with pytest.raises(ValueError, match="x_scale_shard"):
         sar.pair_prequant_scale_gather_matmul(
             x_p, torch.ones(2048, 1, dtype=torch.float32), w, ws
@@ -360,7 +375,10 @@ def test_pair_prequant_scale_gather_dispatch(monkeypatch):
 
 
 def test_sp_collectives_arm_aligns_rank_buffer_and_dispatches(monkeypatch):
+    from vllm.distributed import parallel_state
+
     from vllm_torchtpu.distributed import ep_mesh
+    from vllm_torchtpu.kernels.quantized_matmul import fp8_pair_prequant
     from vllm_torchtpu.layers.adapter import dense_sequence_parallel as dsp
 
     class _Layer(torch.nn.Module):
@@ -378,13 +396,40 @@ def test_sp_collectives_arm_aligns_rank_buffer_and_dispatches(monkeypatch):
     monkeypatch.setattr(sar, "_ARMED", None)
     monkeypatch.setattr(sar, "_REFUSED", None)
     monkeypatch.setattr(sar.envs, "TPU_SMALL_ALL_REDUCE_MAX_BYTES", 64 * HIDDEN * 2)
+    monkeypatch.setattr(sar.envs, "TPU_FP8_PAIR_MATMUL_KERNEL", True)
     _set_world(monkeypatch, ep_ranks=None)
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            world_size=len(RANKS), ranks=list(RANKS), rank_in_group=2
+        ),
+    )
     monkeypatch.setattr(sar, "_gather", lambda obj: [obj] * 8)
     mesh = SimpleNamespace(shape={ep_mesh.EP_AXIS_NAME: 8})
     monkeypatch.setattr(ep_mesh, "build_group_mesh", lambda g, axis: (mesh, 4))
     monkeypatch.setattr(sar, "_build_op", lambda m, axis, max_bytes: _Op())
     monkeypatch.setattr(sar, "_selftest", lambda armed, idx, dev, hs: [])
     monkeypatch.setattr(sar, "_sp_collectives_selftest", lambda armed, idx, dev: [])
+    monkeypatch.setattr(fp8_pair_prequant, "supports_chip", lambda: True)
+
+    pair_builds, pair_owners, pair_silu_owners = [], [], []
+
+    def fake_build_pair(m, axis, tp_ranks, chips, *, fuse_silu=False):
+        pair_builds.append((tp_ranks, fuse_silu))
+        return object()
+
+    monkeypatch.setattr(sar, "_build_pair_prequant_op", fake_build_pair)
+    monkeypatch.setattr(
+        sar,
+        "_pair_prequant_selftest",
+        lambda armed, owner, dev: pair_owners.append(owner) or [],
+    )
+    monkeypatch.setattr(
+        sar,
+        "_pair_prequant_silu_selftest",
+        lambda armed, owner, dev: pair_silu_owners.append(owner) or [],
+    )
 
     ag_calls, rs_calls = [], []
 
@@ -407,6 +452,9 @@ def test_sp_collectives_arm_aligns_rank_buffer_and_dispatches(monkeypatch):
     assert sar.sp_collectives_armed() is True
     assert sar.sp_collectives_supported(RANKS) is True
     assert sar.sp_collectives_supported(tuple(range(8, 16))) is False
+    assert pair_builds == [(tuple(range(8)), False), (tuple(range(8)), True)]
+    assert pair_owners == [4]
+    assert pair_silu_owners == [4]
 
     monkeypatch.setattr(
         "vllm.distributed.get_tp_group",

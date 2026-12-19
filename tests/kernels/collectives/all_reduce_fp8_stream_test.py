@@ -640,3 +640,53 @@ def test_final_norm_matches_unfused_all_reduce_and_rms_norm(m, with_front):
         )
     scale_val = max(float(np.abs(want_out).max()), 1e-6)
     np.testing.assert_allclose(out, want_out, rtol=2e-2, atol=2e-2 * scale_val)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("m", [16, 32])
+def test_supports_gate_up_interleave_block(m):
+    n, h, n1, n2, kx, n3 = 8, 12288, 7168, 12288, 1536, 1792
+    assert arf.supports(
+        n, m, h, n1, n2, kx=kx, out_parts=True, n3=n3, rope=True, gate_up_interleave_block=256
+    )
+    assert arf.supports(
+        n, m, h, n1, n2, kx=kx, final_norm=True, gate_up_interleave_block=256
+    )
+    assert not arf.supports(
+        n, m, h, 1792, None, gate_up_interleave_block=256
+    )
+    assert not arf.supports(
+        n, m, h, n1, n2, gate_up_interleave_block=192
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize("m", [16, 32])
+def test_interleaved_gate_up_matches_uninterleaved(m):
+    _needs_tpus()
+    mesh = _mesh()
+    n = mesh.devices.size
+    h, n1, n2 = n * 256, 1024, n * 256
+    ib = 256
+    args = _operands(mesh, m, h, n1, n2, seed=m + 77)
+    want_out, want_res = _run(
+        mesh, functools.partial(arf.all_reduce_norm_linear, n=n, eps=EPS), args
+    )
+    w1_np = np.asarray(args[4].astype(jnp.float32)).reshape(n, h, 2, n1 // (2 * ib), ib)
+    w1_inter = w1_np.transpose(0, 1, 3, 2, 4).reshape(n * h, n1)
+    s1_np = np.asarray(args[5]).reshape(n, 2, n1 // (2 * ib), ib)
+    s1_inter = s1_np.transpose(0, 2, 1, 3).reshape(n * n1)
+    sharding = jax.sharding.NamedSharding(mesh, P("d"))
+    inter_args = list(args)
+    inter_args[4] = jax.device_put(jnp.asarray(w1_inter, jnp.float8_e4m3fn), sharding)
+    inter_args[5] = jax.device_put(jnp.asarray(s1_inter, jnp.float32), sharding)
+    got_out, got_res = _run(
+        mesh,
+        functools.partial(
+            arf.all_reduce_norm_linear, n=n, eps=EPS, gate_up_interleave_block=ib
+        ),
+        inter_args,
+    )
+    np.testing.assert_array_equal(got_res, want_res)
+    np.testing.assert_array_equal(got_out, want_out)

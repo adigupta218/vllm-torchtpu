@@ -110,6 +110,37 @@ def test_collective_plan_for(m, k, n, tp, plan, want_direct_xs):
         )
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "m,k,n,tp,plan",
+    [
+        (2048, 12288, 7168, 8, fp8_pair_prequant.Plan(1024, 512, True)),
+        (1536, 12288, 7168, 8, fp8_pair_prequant.Plan(768, 512, True)),
+        (1280, 12288, 7168, 8, fp8_pair_prequant.Plan(640, 512, True)),
+        (1024, 12288, 7168, 8, fp8_pair_prequant.Plan(1024, 512, True)),
+        # Self-test shapes at TP8 (n_out=512 = 1 interleaved [gate_256, up_256] block).
+        (512, 1024, 512, 8, fp8_pair_prequant.Plan(512, 512, False)),
+        (1024, 1024, 512, 8, fp8_pair_prequant.Plan(512, 512, False)),
+        # Not divisible by 512 (2 * 256): rejected for fuse_silu.
+        (512, 1024, 256, 8, None),
+        (2048, 12288, 1792, 8, None),
+    ],
+)
+def test_collective_plan_for_fuse_silu(m, k, n, tp, plan):
+    assert (
+        fp8_pair_prequant.collective_plan_for(m, k, n, tp, _VMEM_BYTES, fuse_silu=True)
+        == plan
+    )
+    if plan is not None and plan.resident_x:
+        # Half-width output (tm, 256) frees 1 MiB of VMEM vs full-width (tm, 512).
+        assert (
+            fp8_pair_prequant._collective_vmem_bytes(
+                m, k, plan, tp, fuse_silu=True
+            )
+            <= _VMEM_BYTES - 12 * 1024 * 1024
+        )
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "m,k,n",

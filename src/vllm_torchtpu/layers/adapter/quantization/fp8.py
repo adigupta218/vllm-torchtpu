@@ -99,6 +99,9 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     prebuild_fused_moe_kernel,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
+    GATE_UP_INTERLEAVE_BLOCK,
+    INTERLEAVED_GATE_UP_APPLIED_ATTR,
+    INTERLEAVED_GATE_UP_ATTR,
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
     quantized_matmul,
@@ -1729,8 +1732,29 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             layer, ParallelLMHead
         )
         keep_vllm_layout = getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False) or is_embedding
+        interleave_gate_up = (
+            not keep_vllm_layout
+            and getattr(layer, INTERLEAVED_GATE_UP_ATTR, False)
+            and weight_scale.ndim == 1
+            and weight_scale.shape[0] == ckpt_n_out
+            and ckpt_n_out % (2 * GATE_UP_INTERLEAVE_BLOCK) == 0
+        )
         if not keep_vllm_layout:
-            weight = weight.transpose(0, 1)
+            if interleave_gate_up:
+                inter = ckpt_n_out // 2
+                blocks = inter // GATE_UP_INTERLEAVE_BLOCK
+                weight = (
+                    weight.reshape(2, blocks, GATE_UP_INTERLEAVE_BLOCK, ckpt_n_in)
+                    .permute(3, 1, 0, 2)
+                    .reshape(ckpt_n_in, ckpt_n_out)
+                )
+                weight_scale = (
+                    weight_scale.reshape(2, blocks, GATE_UP_INTERLEAVE_BLOCK)
+                    .permute(1, 0, 2)
+                    .reshape(ckpt_n_out)
+                )
+            else:
+                weight = weight.transpose(0, 1)
 
         # The dequant/requant chain may leave views backed by buffers of a
         # different shape (e.g. a squeezed [n_out, 1] scale). Give the
@@ -1746,6 +1770,8 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         layer.weight.data = weight
         if not keep_vllm_layout:
             setattr(layer, WEIGHT_FLIPPED_ATTR, True)
+            if interleave_gate_up:
+                setattr(layer, INTERLEAVED_GATE_UP_APPLIED_ATTR, True)
         if hasattr(layer, "weight_scale_inv"):
             delattr(layer, "weight_scale_inv")
         if self.quant_config.is_checkpoint_fp8_serialized:
@@ -1815,6 +1841,14 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 w8a16_max_rows=self.w8a16_max_rows,
                 stream_max_rows=stream_max_rows,
             )
+            if getattr(layer, INTERLEAVED_GATE_UP_APPLIED_ATTR, False):
+                inter = out.shape[-1] // 2
+                blocks = inter // GATE_UP_INTERLEAVE_BLOCK
+                out = (
+                    out.reshape(*out.shape[:-1], blocks, 2, GATE_UP_INTERLEAVE_BLOCK)
+                    .transpose(-3, -2)
+                    .reshape(*out.shape[:-1], 2 * inter)
+                )
         if bias is not None:
             out = out + bias
         return out
@@ -1908,10 +1942,77 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             from vllm_torchtpu.distributed import small_all_reduce
 
             if small_all_reduce.pair_prequant_scale_gather_armed():
-                return small_all_reduce.pair_prequant_scale_gather_matmul(
+                out = small_all_reduce.pair_prequant_scale_gather_matmul(
                     x_q, x_scale, tpu_layer.weight, tpu_layer.weight_scale
                 )
-        return fp8_linear_op.prequantized_fp8_matmul(
+            else:
+                out = fp8_linear_op.prequantized_fp8_matmul(
+                    x_q, x_scale, tpu_layer.weight, tpu_layer.weight_scale
+                )
+        else:
+            out = fp8_linear_op.prequantized_fp8_matmul(
+                x_q, x_scale, tpu_layer.weight, tpu_layer.weight_scale
+            )
+        if getattr(layer, INTERLEAVED_GATE_UP_APPLIED_ATTR, False):
+            inter = out.shape[-1] // 2
+            blocks = inter // GATE_UP_INTERLEAVE_BLOCK
+            out = (
+                out.reshape(out.shape[0], blocks, 2, GATE_UP_INTERLEAVE_BLOCK)
+                .transpose(1, 2)
+                .reshape(out.shape[0], 2 * inter)
+            )
+        return out
+
+    def apply_prequantized_silu_mul(
+        self, layer: LinearBase, x_q: torch.Tensor, x_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """Applies `layer`'s interleaved gate|up per-channel FP8 matmul with
+        fused `SiluAndMul` to pre-quantized activations, returning `[m, inter]`."""
+        tpu_layer = cast("TpuLinear", layer)
+        if not getattr(layer, INTERLEAVED_GATE_UP_APPLIED_ATTR, False):
+            raise NotImplementedError(
+                f"{layer.prefix}: fused pre-quantized FP8 SiluAndMul requires "
+                f"interleaved gate|up weights ({INTERLEAVED_GATE_UP_APPLIED_ATTR}=False)"
+            )
+        if not getattr(layer, WEIGHT_FLIPPED_ATTR, False):
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires transposed "
+                f"(k, n) weights ({WEIGHT_FLIPPED_ATTR}=False)"
+            )
+        if tpu_layer.weight.dtype != torch.float8_e4m3fn:
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires "
+                f"float8_e4m3fn weights, got {tpu_layer.weight.dtype}"
+            )
+        if tpu_layer.weight_scale.ndim != 1:
+            raise NotImplementedError(
+                f"{layer.prefix}: pre-quantized FP8 matmul requires 1-D "
+                f"per-channel weight_scale, got shape "
+                f"{tuple(tpu_layer.weight_scale.shape)}"
+            )
+        if (
+            x_q.dtype == torch.bfloat16
+            and x_scale.ndim == 2
+            and x_scale.dtype == torch.float32
+            and x_scale.shape[1] == 1
+            and x_scale.shape[0] != x_q.shape[0]
+        ):
+            from vllm_torchtpu.distributed import small_all_reduce
+
+            if small_all_reduce.pair_prequant_scale_gather_silu_armed():
+                return small_all_reduce.pair_prequant_scale_gather_matmul(
+                    x_q,
+                    x_scale,
+                    tpu_layer.weight,
+                    tpu_layer.weight_scale,
+                    fuse_silu=True,
+                )
+            from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+
+            x_scale = dense_sequence_parallel.all_gather_tokens(
+                x_scale, x_q.shape[0]
+            )
+        return fp8_linear_op.prequantized_fp8_matmul_silu_mul(
             x_q, x_scale, tpu_layer.weight, tpu_layer.weight_scale
         )
 

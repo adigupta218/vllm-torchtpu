@@ -107,6 +107,9 @@ from vllm_torchtpu.layers.adapter.custom_ops.rope_qkv_op import (
     rope_qkv_rows,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
+    GATE_UP_INTERLEAVE_BLOCK,
+    INTERLEAVED_GATE_UP_APPLIED_ATTR,
+    INTERLEAVED_GATE_UP_ATTR,
     KEEP_VLLM_LAYOUT_ATTR,
     get_quantized_gated_mlp_op,
     quantized_gated_mlp,
@@ -389,6 +392,47 @@ def _streams_whole_mlp(mlp: MistralMLP) -> bool:
     )
 
 
+def _gate_up_interleave_block(mlp: MistralMLP) -> int:
+    """Column block width per half when `mlp.gate_up_proj` has been interleaved
+    into `[gate_b, up_b]` blocks at load time, else 0."""
+    return (
+        GATE_UP_INTERLEAVE_BLOCK
+        if getattr(mlp.gate_up_proj, INTERLEAVED_GATE_UP_APPLIED_ATTR, False)
+        else 0
+    )
+
+
+def _can_interleave_gate_up(layer: MistralDecoderLayer) -> bool:
+    """Whether this layer's `mlp.gate_up_proj` can be interleaved at load time
+    into contiguous `GATE_UP_INTERLEAVE_BLOCK`-column `[gate_b, up_b]` blocks
+    for fused `SiluAndMul` in `fp8_pair_prequant`."""
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None:
+        return False
+    gate_up = getattr(mlp, "gate_up_proj", None)
+    if not (
+        envs.TPU_FP8_PAIR_MATMUL_KERNEL
+        and isinstance(getattr(mlp, "act_fn", None), SiluAndMul)
+        and isinstance(gate_up, MergedColumnParallelLinear)
+        and isinstance(getattr(mlp, "down_proj", None), RowParallelLinear)
+        and isinstance(gate_up.quant_method, VllmFp8LinearMethodTPU)
+        and not getattr(gate_up, KEEP_VLLM_LAYOUT_ATTR, False)
+        and gate_up.bias is None
+    ):
+        return False
+    weight = getattr(gate_up, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+        return False
+    output_sizes = getattr(gate_up, "output_sizes", None)
+    if output_sizes is not None and (
+        len(output_sizes) != 2 or output_sizes[0] != output_sizes[1]
+    ):
+        return False
+    # Before process_weights_after_loading, weight is [2 * inter, k].
+    n_out, n_in = weight.shape
+    return n_out % (2 * GATE_UP_INTERLEAVE_BLOCK) == 0 and n_in % 256 == 0
+
+
 def _mlp_forward(mlp: MistralMLP, x: torch.Tensor) -> torch.Tensor:
     """`MistralMLP.forward`, with the gate_up, SiluAndMul and down of a
     weight-streaming MLP in one op (one weight stream at decode)."""
@@ -396,7 +440,12 @@ def _mlp_forward(mlp: MistralMLP, x: torch.Tensor) -> torch.Tensor:
         return mlp(x)
     gate_up, down = mlp.gate_up_proj, mlp.down_proj
     out = quantized_gated_mlp(
-        x, gate_up.weight, gate_up.weight_scale, down.weight, down.weight_scale
+        x,
+        gate_up.weight,
+        gate_up.weight_scale,
+        down.weight,
+        down.weight_scale,
+        gate_up_interleave_block=_gate_up_interleave_block(mlp),
     )
     if down.reduce_results and down.tp_size > 1:
         out = tensor_model_parallel_all_reduce(out)
@@ -487,6 +536,7 @@ def _uses_norm_linear(layer: MistralDecoderLayer, num_tokens: int) -> bool:
         hidden,
         gate_up.weight.shape[1],
         down.weight.shape[1],
+        gate_up_interleave_block=_gate_up_interleave_block(mlp),
     )
 
 
@@ -511,6 +561,7 @@ def _folds_o_proj(layer: MistralDecoderLayer) -> bool:
         mlp.gate_up_proj.weight.shape[1],
         mlp.down_proj.weight.shape[1],
         o_proj.weight.shape[0],
+        gate_up_interleave_block=_gate_up_interleave_block(mlp),
     )
 
 
@@ -538,6 +589,7 @@ def _mlp_output_in_parts(layer: MistralDecoderLayer) -> bool:
         mlp.down_proj.weight.shape[1],
         kx,
         parts=True,
+        gate_up_interleave_block=_gate_up_interleave_block(mlp),
     )
 
 
@@ -558,6 +610,7 @@ def _mlp_ropes_next_qkv(layer: MistralDecoderLayer) -> bool:
         parts=True,
         n3=attn.qkv_proj.weight.shape[1],
         rope=True,
+        gate_up_interleave_block=_gate_up_interleave_block(layer.mlp),
     )
 
 
@@ -582,6 +635,7 @@ def _mlp_runs_next_qkv(layer: MistralDecoderLayer) -> bool:
             kx,
             parts=True,
             n3=attn.qkv_proj.weight.shape[1],
+            gate_up_interleave_block=_gate_up_interleave_block(mlp),
         )
     )
 
@@ -614,6 +668,7 @@ def _fuses_final_norm(layer: MistralDecoderLayer) -> bool:
         mlp.down_proj.weight.shape[1],
         kx,
         final_norm=True,
+        gate_up_interleave_block=_gate_up_interleave_block(mlp),
     )
 
 
@@ -705,6 +760,7 @@ def _norm_linear_forward(
         tail=tail,
         cos_sin=cos_sin,
         final_norm_weight=final_norm_weight,
+        gate_up_interleave_block=_gate_up_interleave_block(mlp),
     )
     if cos_sin is not None:
         q, kv, residual = outs
@@ -857,9 +913,15 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
         register_query_rows_metadata_ops(_SP_NUM_CHUNKS)
     else:
         _building.enabled = False
+    interleave_block = 0
+    if _building.enabled and _can_interleave_gate_up(self):
+        setattr(self.mlp.gate_up_proj, INTERLEAVED_GATE_UP_ATTR, True)
+        interleave_block = GATE_UP_INTERLEAVE_BLOCK
     if _building.norm_linear and _supports_norm_linear(self):
         for norm in (self.input_layernorm, self.post_attention_layernorm):
-            small_all_reduce.request_norm_linear(norm.variance_epsilon)
+            small_all_reduce.request_norm_linear(
+                norm.variance_epsilon, gate_up_interleave_block=interleave_block
+            )
     else:
         _building.norm_linear = False
     layer._tpu_sp = _building
@@ -896,8 +958,9 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
     if layer._tpu_sp_last and _building.enabled:
         logger.info(
             "Mistral 3: sequence-parallel decoder layers on large buckets "
-            "(rope into attention inputs: %s).",
+            "(rope into attention inputs: %s; interleaved gate_up fused silu: %s).",
             layer._tpu_sp_rope_rows,
+            bool(interleave_block),
         )
 
 
@@ -1165,12 +1228,16 @@ def _sequence_parallel_forward(
             # The next layer's chunk 0 is quantized before this chunk's MLP, so
             # its gather can be issued while the MLP runs.
             mlp_rows_prev = ordered_after(mlp_rows_prev, next_chunk[1])
-        gate_up = dense_sequence_parallel.apply_prequantized_fp8_linear(
-            mlp.gate_up_proj, mlp_rows_prev, mlp_scales
-        )
-        partial = mlp.down_proj.quant_method.apply(
-            mlp.down_proj, mlp.act_fn(gate_up), None
-        )
+        if _gate_up_interleave_block(mlp):
+            act = dense_sequence_parallel.apply_prequantized_fp8_linear_silu_mul(
+                mlp.gate_up_proj, mlp_rows_prev, mlp_scales
+            )
+        else:
+            gate_up = dense_sequence_parallel.apply_prequantized_fp8_linear(
+                mlp.gate_up_proj, mlp_rows_prev, mlp_scales
+            )
+            act = mlp.act_fn(gate_up)
+        partial = mlp.down_proj.quant_method.apply(mlp.down_proj, act, None)
         if outputs:
             partial = ordered_after(partial, outputs[-1])
         if last_chunk and next_chunk is not None:

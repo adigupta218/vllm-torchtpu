@@ -111,6 +111,36 @@ def _prequantized_fp8_matmul_pairs_jax(
     return _prequantized_fp8_matmul_packed_jax(x_p, x_scale, w_q, w_scale)
 
 
+def _prequantized_fp8_matmul_silu_jax(
+    x_q: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> jax.Array:
+    out = _prequantized_fp8_matmul_jax(x_q, x_scale, w_q, w_scale)
+    return fp8_pair_prequant._interleaved_silu_and_mul_bf16(out)
+
+
+def _prequantized_fp8_matmul_packed_silu_jax(
+    x_p: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> jax.Array:
+    return _prequantized_fp8_matmul_silu_jax(
+        _unpack_fp8_pairs(x_p), x_scale, w_q, w_scale
+    )
+
+
+def _prequantized_fp8_matmul_pairs_silu_jax(
+    x_p: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> jax.Array:
+    """`_prequantized_fp8_matmul_packed_silu_jax`, fusing `silu_and_mul_bf16`
+    into `fp8_pair_prequant` on the shapes it takes."""
+    m, k, n = x_p.shape[0], *w_q.shape
+    if w_q.dtype == jnp.float8_e4m3fn and fp8_pair_prequant.supports(
+        m, k, n, fuse_silu=True
+    ):
+        return fp8_pair_prequant.pair_prequantized_matmul(
+            x_p, x_scale, w_q, w_scale, fuse_silu=True
+        )
+    return _prequantized_fp8_matmul_packed_silu_jax(x_p, x_scale, w_q, w_scale)
+
+
 # The ops, built once by `register_fp8_linear_ops` outside torch.compile tracing.
 _ops: dict[str, Any] = {}
 
@@ -170,11 +200,34 @@ def register_fp8_linear_ops() -> None:
         else _prequantized_fp8_matmul_packed_jax,
     )
     matmul_packed_op.register_fake(_fake_matmul)
+
+    def _fake_matmul_silu(
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_q: torch.Tensor,
+        w_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        del x_scale, w_scale
+        return x_q.new_empty((x_q.shape[0], w_q.shape[-1] // 2), dtype=torch.bfloat16)
+
+    matmul_silu_op = pallas.jax_op(
+        "pallas::fp8_prequantized_matmul_silu", _prequantized_fp8_matmul_silu_jax
+    )
+    matmul_silu_op.register_fake(_fake_matmul_silu)
+    matmul_packed_silu_op = pallas.jax_op(
+        "pallas::fp8_prequantized_matmul_packed_silu",
+        _prequantized_fp8_matmul_pairs_silu_jax
+        if envs.TPU_FP8_PAIR_MATMUL_KERNEL
+        else _prequantized_fp8_matmul_packed_silu_jax,
+    )
+    matmul_packed_silu_op.register_fake(_fake_matmul_silu)
     _ops.update(
         quantize=quantize_op,
         quantize_packed=quantize_packed_op,
         matmul=matmul_op,
         matmul_packed=matmul_packed_op,
+        matmul_silu=matmul_silu_op,
+        matmul_packed_silu=matmul_packed_silu_op,
     )
 
 
@@ -230,5 +283,46 @@ def prequantized_fp8_matmul(
             f"the activations' k ({k}), got {tuple(weight.shape)}"
         )
     return _ops["matmul_packed" if packed else "matmul"](
+        x_q, x_scale, weight, weight_scale
+    )
+
+
+def prequantized_fp8_matmul_silu_mul(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Contracts pre-quantized `uint8[m, k]` rows, or their `bfloat16[m, k // 2]`
+    byte pairs, with interleaved `(k, 2 * inter)` FP8 gate|up weights and applies
+    fused `SiluAndMul`, returning `bf16[m, inter]`."""
+    packed = x_q.dtype == torch.bfloat16
+    if x_q.ndim != 2 or not (packed or x_q.dtype == torch.uint8):
+        raise ValueError(
+            f"prequantized_fp8_matmul_silu_mul expects 2-D uint8 or packed bfloat16 "
+            f"x_q, got {x_q.dtype} {tuple(x_q.shape)}"
+        )
+    k = x_q.shape[1] * 2 if packed else x_q.shape[1]
+    if (
+        x_scale.ndim != 2
+        or x_scale.dtype != torch.float32
+        or x_scale.shape[0] != x_q.shape[0]
+        or x_scale.shape[1] != 1
+    ):
+        raise ValueError(
+            f"prequantized_fp8_matmul_silu_mul expects float32 x_scale of shape "
+            f"({x_q.shape[0]}, 1), got {x_scale.dtype} {tuple(x_scale.shape)}"
+        )
+    if (
+        weight.ndim != 2
+        or k != weight.shape[0]
+        or weight.shape[1] % (2 * fp8_pair_prequant._INTERLEAVE_BLOCK) != 0
+    ):
+        raise ValueError(
+            f"prequantized_fp8_matmul_silu_mul expects 2-D interleaved weight with "
+            f"shape[0] == {k} and shape[1] % {2 * fp8_pair_prequant._INTERLEAVE_BLOCK} "
+            f"== 0, got {tuple(weight.shape)}"
+        )
+    return _ops["matmul_packed_silu" if packed else "matmul_silu"](
         x_q, x_scale, weight, weight_scale
     )

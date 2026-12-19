@@ -225,6 +225,7 @@ def _gated_mlp_kernel(
     n1,
     rows2,
     n2,
+    gate_up_interleave_block=0,
 ):
     def weight_copy(g):
         """Copy of tile g of the gate_up tiles followed by the down tiles."""
@@ -270,9 +271,33 @@ def _gated_mlp_kernel(
     # Each scale is first read in its epilogue: its copy lands under the stream.
     copies[1].wait()
     # The unfused path writes gate|up as bf16 and quantizes SiluAndMul's output.
-    h = (acc1[...] * xs_v[...] * s1_v[...]).astype(jnp.bfloat16)
-    inter = h.shape[1] // 2
-    hq_v[...], hs_v[...] = _quantize_rows(silu_and_mul_bf16(h[:, :inter], h[:, inter:]))
+    inter = acc1.shape[1] // 2
+    if gate_up_interleave_block:
+        xs = xs_v[...]
+        b_cols = gate_up_interleave_block
+        row_max = None
+        for b in range(inter // b_cols):
+            g_off = 2 * b * b_cols
+            u_off = g_off + b_cols
+            act_b = silu_and_mul_bf16(
+                acc1[:, pl.ds(g_off, b_cols)] * xs * s1_v[:, pl.ds(g_off, b_cols)],
+                acc1[:, pl.ds(u_off, b_cols)] * xs * s1_v[:, pl.ds(u_off, b_cols)],
+            )
+            acc1[:, pl.ds(b * b_cols, b_cols)] = act_b.astype(jnp.float32)
+            b_max = jnp.max(jnp.abs(act_b), axis=1, keepdims=True).astype(jnp.float32)
+            row_max = b_max if row_max is None else jnp.maximum(row_max, b_max)
+        q_max = float(jnp.finfo(FP8).max)
+        scale = row_max * jnp.float32(1.0 / q_max)
+        scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+        hs_v[...] = scale
+        hq_v[...] = jnp.clip(
+            acc1[:, pl.ds(0, inter)] * (jnp.float32(1.0) / scale), -q_max, q_max
+        ).astype(FP8)
+    else:
+        h = (acc1[...] * xs_v[...] * s1_v[...]).astype(jnp.bfloat16)
+        hq_v[...], hs_v[...] = _quantize_rows(
+            silu_and_mul_bf16(h[:, :inter], h[:, inter:])
+        )
     stream(n1, n2, rows2, hq_v, w2buf, acc2)
     copies[2].wait()
     o_v[...] = (acc2[...] * hs_v[...] * s2_v[...]).astype(o_v.dtype)
@@ -282,13 +307,24 @@ def _gated_mlp_kernel(
 
 
 def supports_gated_mlp(
-    x: jax.Array, w1: jax.Array, s1: jax.Array, w2: jax.Array, s2: jax.Array
+    x: jax.Array,
+    w1: jax.Array,
+    s1: jax.Array,
+    w2: jax.Array,
+    s2: jax.Array,
+    *,
+    gate_up_interleave_block: int = 0,
 ) -> bool:
     """Whether fp8_stream_gated_mlp takes these operands: a supported gate|up
     linear whose lane-aligned halves feed a supported down linear, with a VMEM
     plan under _MAX_VMEM_BYTES."""
     m, h = x.shape
     n1, n2 = w1.shape[1], w2.shape[1]
+    if gate_up_interleave_block and (
+        gate_up_interleave_block % _LANES != 0
+        or (n1 // 2) % gate_up_interleave_block != 0
+    ):
+        return False
     return (
         supports(x, w1, s1)
         and (n1 // 2) % _LANES == 0
@@ -310,7 +346,9 @@ def _gated_mlp_vmem_bytes(m: int, h: int, n1: int, n2: int) -> int:
 
 
 @functools.cache
-def _build_gated_mlp(m: int, h: int, n1: int, n2: int):
+def _build_gated_mlp(
+    m: int, h: int, n1: int, n2: int, gate_up_interleave_block: int = 0
+):
     inter = n1 // 2
     rows1, rows2 = _tile_rows(h, n1), _tile_rows(inter, n2)
     any_space = pl.BlockSpec(memory_space=pl.ANY)
@@ -331,6 +369,7 @@ def _build_gated_mlp(m: int, h: int, n1: int, n2: int):
         pltpu.VMEM((m, n1), jnp.float32),  # gate_up accumulator
         pltpu.VMEM((m, n2), jnp.float32),  # down accumulator
     ]
+    ib_suffix = f"_ib{gate_up_interleave_block}" if gate_up_interleave_block else ""
     return pl.pallas_call(
         functools.partial(
             _gated_mlp_kernel,
@@ -338,6 +377,7 @@ def _build_gated_mlp(m: int, h: int, n1: int, n2: int):
             n1=h // rows1,
             rows2=rows2,
             n2=inter // rows2,
+            gate_up_interleave_block=gate_up_interleave_block,
         ),
         out_shape=jax.ShapeDtypeStruct((m, n2), jnp.bfloat16),
         in_specs=[any_space] * 5,
@@ -346,12 +386,18 @@ def _build_gated_mlp(m: int, h: int, n1: int, n2: int):
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=_gated_mlp_vmem_bytes(m, h, n1, n2)
         ),
-        name=f"fp8_stream_gated_mlp_m{m}_h{h}_i{inter}_n{n2}",
+        name=f"fp8_stream_gated_mlp_m{m}_h{h}_i{inter}_n{n2}{ib_suffix}",
     )
 
 
 def fp8_stream_gated_mlp(
-    x: jax.Array, w1: jax.Array, s1: jax.Array, w2: jax.Array, s2: jax.Array
+    x: jax.Array,
+    w1: jax.Array,
+    s1: jax.Array,
+    w2: jax.Array,
+    s2: jax.Array,
+    *,
+    gate_up_interleave_block: int = 0,
 ) -> jax.Array:
     """``down(SiluAndMul(gate_up(x)))`` for per-channel FP8 linears in one call.
 
@@ -360,7 +406,9 @@ def fp8_stream_gated_mlp(
     down weight's first tiles stream while the gate_up tail and the activation
     are computed.
     """
-    if not supports_gated_mlp(x, w1, s1, w2, s2):
+    if not supports_gated_mlp(
+        x, w1, s1, w2, s2, gate_up_interleave_block=gate_up_interleave_block
+    ):
         raise ValueError(
             f"fp8_stream_gated_mlp does not take x {x.shape} {x.dtype}, "
             f"w1 {w1.shape} {w1.dtype}, w2 {w2.shape} {w2.dtype}"
@@ -370,7 +418,7 @@ def fp8_stream_gated_mlp(
     pin = functools.partial(
         pltpu.with_memory_space_constraint, memory_space=pltpu.MemorySpace.HBM
     )
-    return _build_gated_mlp(m, h, n1, n2)(
+    return _build_gated_mlp(m, h, n1, n2, gate_up_interleave_block)(
         x,
         pin(s1.reshape(1, n1).astype(jnp.float32)),
         pin(w1),

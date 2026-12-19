@@ -53,6 +53,19 @@ KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 # back and silently corrupt the values.
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 
+# Marks a MergedColumnParallelLinear `gate_up_proj` whose K-major runtime weight
+# and 1-D per-channel `weight_scale` are interleaved in blocks of
+# `GATE_UP_INTERLEAVE_BLOCK` columns per half (`[k, blocks, 2, 256]` ->
+# `[k, 2 * inter]`, `[blocks, 2, 256]` -> `[2 * inter]`) so each contiguous
+# 512-column weight block holds `[gate_b(256), up_b(256)]` for fused
+# `silu_and_mul_bf16` in `fp8_pair_prequant` without changing its 1024x512 plan.
+# `INTERLEAVED_GATE_UP_ATTR` is set by the model patch in `__init__` (before
+# `process_weights_after_loading`), and `INTERLEAVED_GATE_UP_APPLIED_ATTR` is
+# set once the permutation is materialized alongside `WEIGHT_FLIPPED_ATTR`.
+GATE_UP_INTERLEAVE_BLOCK = 256
+INTERLEAVED_GATE_UP_ATTR = "_tpu_interleaved_gate_up"
+INTERLEAVED_GATE_UP_APPLIED_ATTR = "_tpu_interleaved_gate_up_applied"
+
 
 def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jax.typing.DTypeLike:
     """Return the activation quant dtype paired with a given weight dtype.
@@ -193,17 +206,32 @@ def quantized_matmul(
 
 
 def _quantized_gated_mlp_jax(
-    x: jax.Array, w1: jax.Array, s1: jax.Array, w2: jax.Array, s2: jax.Array
+    x: jax.Array,
+    w1: jax.Array,
+    s1: jax.Array,
+    w2: jax.Array,
+    s2: jax.Array,
+    gate_up_interleave_block: int = 0,
 ) -> jax.Array:
     """`down(SiluAndMul(gate_up(x)))` for per-channel FP8 linears: one
     `fp8_stream_gated_mlp` call at decode row counts, XLA otherwise."""
     if x.shape[0] <= fp8_stream.MAX_ROWS and fp8_stream.supports_gated_mlp(
-        x, w1, s1, w2, s2
+        x, w1, s1, w2, s2, gate_up_interleave_block=gate_up_interleave_block
     ):
-        return fp8_stream.fp8_stream_gated_mlp(x, w1, s1, w2, s2)
+        return fp8_stream.fp8_stream_gated_mlp(
+            x, w1, s1, w2, s2, gate_up_interleave_block=gate_up_interleave_block
+        )
     h = xla_quantized_matmul(x, w1, s1)
     inter = h.shape[1] // 2
-    return xla_quantized_matmul(silu_and_mul_bf16(h[:, :inter], h[:, inter:]), w2, s2)
+    if gate_up_interleave_block:
+        blocks = inter // gate_up_interleave_block
+        h_blocks = h.reshape(h.shape[0], blocks, 2, gate_up_interleave_block)
+        gate = h_blocks[:, :, 0, :].reshape(h.shape[0], inter)
+        up = h_blocks[:, :, 1, :].reshape(h.shape[0], inter)
+        act = silu_and_mul_bf16(gate, up)
+    else:
+        act = silu_and_mul_bf16(h[:, :inter], h[:, inter:])
+    return xla_quantized_matmul(act, w2, s2)
 
 
 _quantized_gated_mlp_op: Callable | None = None
@@ -219,8 +247,8 @@ def get_quantized_gated_mlp_op() -> Callable:
             return _quantized_gated_mlp_op
         op = pallas.jax_op("pallas::quantized_gated_mlp", _quantized_gated_mlp_jax)
 
-        def _fake(x, w1, s1, w2, s2):
-            del w1, s1, s2
+        def _fake(x, w1, s1, w2, s2, gate_up_interleave_block: int = 0):
+            del w1, s1, s2, gate_up_interleave_block
             return torch.empty(x.shape[0], w2.shape[1], dtype=x.dtype, device=x.device)
 
         op.register_fake(_fake)
@@ -234,6 +262,8 @@ def quantized_gated_mlp(
     s1: torch.Tensor,
     w2: torch.Tensor,
     s2: torch.Tensor,
+    *,
+    gate_up_interleave_block: int = 0,
 ) -> torch.Tensor:
     """Torch entry of `_quantized_gated_mlp_jax`: `w1` [k, 2 * inter] is the merged
     gate|up weight and `w2` [inter, n] the down weight, both K-major FP8 with
@@ -245,7 +275,9 @@ def quantized_gated_mlp(
             "at load"
         )
     x_2d = x.reshape(-1, x.shape[-1])
-    return op(x_2d, w1, s1, w2, s2).reshape(*x.shape[:-1], w2.shape[1])
+    return op(x_2d, w1, s1, w2, s2, gate_up_interleave_block).reshape(
+        *x.shape[:-1], w2.shape[1]
+    )
 
 
 def _quantized_matmul_fp4_jax(
